@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[allow(dead_code)] // dipakai penuh di Fase 2
 mod adblock;
 mod browser;
 mod privacy;

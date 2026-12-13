@@ -1,0 +1,38 @@
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import './index.css';
+import { BrowserWindow } from './components/BrowserWindow';
+import { ContextMenu } from './components/ContextMenu';
+import { NewTabPage } from './components/NewTabPage';
+import { SettingsPanel } from './components/SettingsPanel';
+
+function resolveSurface(): React.ReactNode {
+  const params = new URLSearchParams(window.location.search);
+  const surface = params.get('surface');
+  const path = window.location.pathname.replace(/^\//, '');
+
+  if (surface === 'chrome' || path === 'chrome') {
+    const vtabs = params.get('vtabs') === '1';
+    return <BrowserWindow verticalPaneOnly={vtabs} />;
+  }
+  if (surface === 'vtabs') {
+    return <BrowserWindow verticalPaneOnly />;
+  }
+  if (surface === 'menu' || path === 'menu') {
+    return <ContextMenu />;
+  }
+  if (path === 'settings' || surface === 'settings') {
+    return <SettingsPanel initialSection="started" />;
+  }
+  if (path === 'history' || surface === 'history') {
+    return <SettingsPanel initialSection="history" />;
+  }
+  if (path === 'bookmarks' || surface === 'bookmarks') {
+    return <SettingsPanel initialSection="bookmarks" />;
+  }
+  return <NewTabPage />;
+}
+
+createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>{resolveSurface()}</React.StrictMode>
+);

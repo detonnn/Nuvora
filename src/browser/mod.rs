@@ -1,17 +1,25 @@
-//! Browser shell: window utama, popup menu native, vertical/horizontal tabs, dan custom protocol.
+//! Browser shell: frameless tao window, React + TypeScript UI surfaces,
+//! and multi-tab Chromium (WebView2) content engine.
+mod engine;
+mod ipc;
 mod omnibox;
 mod tabs;
 
 use crate::{
+    adblock::AdBlocker,
     privacy,
     storage::{AppSettings, Storage},
 };
+use ipc::{parse_ipc_message, UiCommand};
 use omnibox::{BOOKMARKS_URL, HISTORY_URL, HOME, SETTINGS_URL};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tabs::Tab;
 use tao::{
@@ -21,7 +29,7 @@ use tao::{
     platform::windows::WindowBuilderExtWindows,
     window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
 };
-use wry::{dpi, PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{dpi, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 const TAB_ROW_H: f64 = 38.0;
 const NAV_BAR_H: f64 = 40.0;
@@ -36,7 +44,10 @@ pub enum UserEvent {
     Ipc(String),
     Title(u32, String),
     Loading(u32, bool, String),
+    HistoryState { id: u32, can_go_back: bool, can_go_forward: bool },
     Navigate(u32, String),
+    OpenPopupTab { url: String, private: bool },
+    TrackerBlocked,
     SettingsChanged,
     Exit,
 }
@@ -56,6 +67,9 @@ struct Browser {
     closed_tabs: Vec<String>,
     active: usize,
     next_id: u32,
+    blocker: Arc<AdBlocker>,
+    adblock_enabled: Arc<AtomicBool>,
+    unsaved_blocks: u64,
     storage: Arc<Mutex<Storage>>,
     settings: AppSettings,
 }
@@ -70,6 +84,16 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
 fn logical_size(w: &Window) -> (f64, f64) {
     let s = w.inner_size().to_logical::<f64>(w.scale_factor());
     (s.width, s.height)
+}
+
+fn ui_surface_url(surface: &str) -> String {
+    if let Ok(dev) = std::env::var("NUVORA_DEV_URL") {
+        let base = dev.trim_end_matches('/');
+        if !base.is_empty() {
+            return format!("{base}/?surface={surface}");
+        }
+    }
+    format!("http://brows.internal/{surface}?surface={surface}")
 }
 
 fn make_tab_init_script(secret: &str) -> String {
@@ -162,15 +186,19 @@ fn build_protocol_response(
     let json_resp = |val: serde_json::Value| resp("application/json", Cow::Owned(val.to_string().into_bytes()));
 
     match (method, path) {
+        (_, "/assets/app.js") => resp(
+            "application/javascript; charset=utf-8",
+            Cow::Borrowed(include_bytes!("../../frontend/dist/assets/app.js")),
+        ),
+        (_, "/assets/app.css") => resp(
+            "text/css; charset=utf-8",
+            Cow::Borrowed(include_bytes!("../../frontend/dist/assets/app.css")),
+        ),
         (_, "/logo.png") => resp("image/png", Cow::Borrowed(include_bytes!("../../ui/logo.png"))),
         (_, "/wallpapers/dunes.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/dunes.jpg"))),
         (_, "/wallpapers/alps.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/alps.jpg"))),
         (_, "/wallpapers/ocean.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/ocean.jpg"))),
         (_, "/wallpapers/city.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/city.jpg"))),
-        (_, "/chrome") => resp("text/html; charset=utf-8", Cow::Borrowed(include_bytes!("../../ui/chrome.html"))),
-        (_, "/settings") | (_, "/history") | (_, "/bookmarks") => {
-            resp("text/html; charset=utf-8", Cow::Borrowed(include_bytes!("../../ui/settings.html")))
-        }
         ("GET", "/api/settings") => {
             let s = storage.lock().map(|g| g.load_settings()).unwrap_or_default();
             json_resp(serde_json::to_value(s).unwrap_or_default())
@@ -232,7 +260,10 @@ fn build_protocol_response(
             }
             json_resp(json!({"ok": true}))
         }
-        _ => resp("text/html; charset=utf-8", Cow::Borrowed(include_bytes!("../../ui/newtab.html"))),
+        _ => resp(
+            "text/html; charset=utf-8",
+            Cow::Borrowed(include_bytes!("../../frontend/dist/index.html")),
+        ),
     }
 }
 
@@ -248,6 +279,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let initial_settings = raw_storage.load_settings();
     let initial_session = raw_storage.load_session();
     let storage = Arc::new(Mutex::new(raw_storage));
+
+    let blocker = Arc::new(AdBlocker::default_engine());
+    let adblock_enabled = Arc::new(AtomicBool::new(initial_settings.adblock_enabled));
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let ipc_secret = format!("nv_{nanos:x}_{}", std::process::id());
@@ -277,9 +311,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build(&event_loop)?;
 
     let p_chrome = proxy.clone();
+    let st_chrome = Arc::clone(&storage);
+    let pr_chrome = proxy.clone();
     let chrome = WebViewBuilder::new()
         .with_background_color(DARK_BG)
-        .with_html(include_str!("../../ui/chrome.html"))
+        .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_chrome, &pr_chrome))
+        .with_url(&ui_surface_url("chrome"))
         .with_bounds(rect(0.0, 0.0, logical_size(&window).0, TAB_ROW_H + NAV_BAR_H))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = p_chrome.send_event(UserEvent::Ipc(req.body().clone()));
@@ -292,7 +329,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let vtabs = WebViewBuilder::new()
         .with_background_color(DARK_BG)
         .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_vtabs, &pr_vtabs))
-        .with_url("http://brows.internal/chrome?vtabs=1")
+        .with_url(&ui_surface_url("vtabs"))
         .with_bounds(rect(0.0, NAV_BAR_H, VTABS_W, 700.0))
         .with_visible(initial_settings.vertical_tabs)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -301,9 +338,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build_as_child(&window)?;
 
     let p_menu = proxy.clone();
+    let st_menu = Arc::clone(&storage);
+    let pr_menu = proxy.clone();
     let menu_wv = WebViewBuilder::new()
         .with_background_color(DARK_BG)
-        .with_html(include_str!("../../ui/menu.html"))
+        .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_menu, &pr_menu))
+        .with_url(&ui_surface_url("menu"))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = p_menu.send_event(UserEvent::Ipc(req.body().clone()));
         })
@@ -324,6 +364,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         closed_tabs: Vec::new(),
         active: 0,
         next_id: 1,
+        blocker,
+        adblock_enabled,
+        unsaved_blocks: 0,
         storage,
         settings: initial_settings,
     };
@@ -368,7 +411,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             },
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } if window_id == menu_id => {
-                // Abaikan focus jitter Win32 tepat saat menu baru dibuka
                 if b.menu_opened_at.elapsed() >= Duration::from_millis(280) {
                     b.hide_menu();
                 }
@@ -385,7 +427,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl Browser {
-    fn on_exit(&self) {
+    fn flush_blocked_counter(&mut self) {
+        if self.unsaved_blocks == 0 {
+            return;
+        }
+        let delta = self.unsaved_blocks;
+        self.unsaved_blocks = 0;
+        if let Ok(g) = self.storage.lock() {
+            let mut s = g.load_settings();
+            s.trackers_blocked += delta;
+            let _ = g.save_settings(&s);
+            self.settings.trackers_blocked = s.trackers_blocked;
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.flush_blocked_counter();
         let urls: Vec<String> = self
             .tabs
             .iter()
@@ -451,7 +508,8 @@ impl Browser {
         let pos = self.window.inner_position().unwrap_or(PhysicalPosition::new(100, 100));
         let (win_w, _) = logical_size(&self.window);
         let mw = if expanded { MENU_EXPANDED_W } else { MENU_W };
-        let lx = (pos.x as f64 / scale) + win_w - mw - 8.0;
+        let right_offset = if self.settings.vertical_tabs { 146.0 } else { 8.0 };
+        let lx = (pos.x as f64 / scale) + win_w - mw - right_offset;
         let ly = (pos.y as f64 / scale) + self.top_height() + 4.0;
         self.menu_win.set_inner_size(LogicalSize::new(mw, MENU_H));
         self.menu_win.set_outer_position(LogicalPosition::new(lx.max(0.0), ly.max(0.0)));
@@ -486,7 +544,8 @@ impl Browser {
     fn new_tab(&mut self, url: &str, private: bool) -> wry::Result<()> {
         let id = self.next_id;
         self.next_id += 1;
-        let (p1, p2, p3, p_proto, p_ipc) = (
+        let (p1, p2, p3, p_proto, p_ipc, p_popup) = (
+            self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
@@ -506,6 +565,15 @@ impl Browser {
                 if let Some(cmd) = req.body().strip_prefix(&secret_prefix) {
                     let _ = p_ipc.send_event(UserEvent::Ipc(cmd.to_string()));
                 }
+            })
+            .with_new_window_req_handler(move |popup_url, _features| {
+                if !popup_url.is_empty() && popup_url != "about:blank" {
+                    let _ = p_popup.send_event(UserEvent::OpenPopupTab {
+                        url: popup_url,
+                        private,
+                    });
+                }
+                NewWindowResponse::Deny
             })
             .with_url(url)
             .with_bounds(self.content_rect())
@@ -548,6 +616,14 @@ impl Browser {
             })
             .build_as_child(&self.window)?;
 
+        engine::attach_chromium_hooks(
+            id,
+            &webview,
+            Arc::clone(&self.blocker),
+            Arc::clone(&self.adblock_enabled),
+            self.proxy.clone(),
+        );
+
         self.tabs.push(Tab {
             id,
             webview,
@@ -555,6 +631,8 @@ impl Browser {
             url: url.into(),
             private,
             loading: true,
+            can_go_back: false,
+            can_go_forward: false,
             zoom: 100,
         });
         self.active = self.tabs.len() - 1;
@@ -569,7 +647,6 @@ impl Browser {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// Pindahkan fokus ke tab tetangga terlebih dahulu sebelum animasi tutup selesai (anti-blink).
     fn preclose_tab(&mut self, id: u32) {
         let Some(i) = self.index(id) else { return };
         if i == self.active && self.tabs.len() > 1 {
@@ -589,7 +666,6 @@ impl Browser {
             self.closed_tabs.push(self.tabs[i].url.clone());
         }
         if self.tabs.len() == 1 {
-            // Buat tab baru dulu agar layar tidak pernah kosong/blink putih, baru hapus tab lama
             let _ = self.new_tab(HOME, false);
             let old = self.tabs.remove(0);
             self.active = 0;
@@ -606,7 +682,6 @@ impl Browser {
         } else {
             self.active
         };
-        // Tampilkan tab pengganti DULU sebelum melepas WebView lama -> bebas kedip (zero blink)!
         let replacement_idx = if next_active >= i { next_active + 1 } else { next_active };
         if let Some(rep) = self.tabs.get(replacement_idx) {
             let _ = rep.webview.set_visible(true);
@@ -629,7 +704,6 @@ impl Browser {
 
     fn show_active(&self) {
         self.layout();
-        // 1) Tampilkan tab aktif dulu supaya tidak ada frame kosong
         if let Some(active_tab) = self.tabs.get(self.active) {
             let _ = active_tab.webview.set_visible(true);
             if omnibox::is_newtab(&active_tab.url) {
@@ -638,7 +712,6 @@ impl Browser {
                 let _ = active_tab.webview.focus();
             }
         }
-        // 2) Baru sembunyikan tab lain
         for (i, t) in self.tabs.iter().enumerate() {
             if i != self.active {
                 let _ = t.webview.set_visible(false);
@@ -659,7 +732,7 @@ impl Browser {
     }
 
     fn set_zoom(&mut self, next_zoom: u32) {
-        let z = next_zoom.clamp(30, 300);
+        let z = next_zoom.clamp(25, 300);
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.zoom = z;
             let _ = t.webview.zoom(z as f64 / 100.0);
@@ -676,7 +749,17 @@ impl Browser {
         let tabs: Vec<_> = self
             .tabs
             .iter()
-            .map(|t| json!({"id": t.id, "title": t.title, "url": t.url, "private": t.private, "loading": t.loading}))
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "url": t.url,
+                    "private": t.private,
+                    "loading": t.loading,
+                    "can_go_back": t.can_go_back,
+                    "can_go_forward": t.can_go_forward,
+                })
+            })
             .collect();
         let a = self.tabs.get(self.active);
         let cur_url = a.map_or("", |t| t.url.as_str());
@@ -692,6 +775,8 @@ impl Browser {
             "url": cur_url,
             "private": a.map_or(false, |t| t.private),
             "loading": a.map_or(false, |t| t.loading),
+            "can_go_back": a.map_or(false, |t| t.can_go_back),
+            "can_go_forward": a.map_or(false, |t| t.can_go_forward),
             "zoom": a.map_or(100, |t| t.zoom),
             "bookmarked": bookmarked,
             "bookmarks": bookmarks,
@@ -709,11 +794,36 @@ impl Browser {
 
     fn handle(&mut self, e: UserEvent) {
         match e {
-            UserEvent::Ipc(m) => self.ipc(&m),
+            UserEvent::Ipc(raw) => {
+                if let Some(cmd) = parse_ipc_message(&raw) {
+                    self.dispatch_command(cmd);
+                }
+            }
+            UserEvent::TrackerBlocked => {
+                self.unsaved_blocks += 1;
+                self.settings.trackers_blocked += 1;
+                if self.unsaved_blocks >= 10 {
+                    self.flush_blocked_counter();
+                    self.sync_ui();
+                }
+            }
+            UserEvent::OpenPopupTab { url, private } => {
+                let _ = self.new_tab(&url, private);
+            }
+            UserEvent::HistoryState { id, can_go_back, can_go_forward } => {
+                if let Some(i) = self.index(id) {
+                    self.tabs[i].can_go_back = can_go_back;
+                    self.tabs[i].can_go_forward = can_go_forward;
+                    if i == self.active {
+                        self.sync_ui();
+                    }
+                }
+            }
             UserEvent::SettingsChanged => {
                 if let Ok(g) = self.storage.lock() {
                     self.settings = g.load_settings();
                 }
+                self.adblock_enabled.store(self.settings.adblock_enabled, Ordering::Relaxed);
                 self.last_layout.set((0, 0, 0, 0));
                 self.layout();
                 self.sync_ui();
@@ -725,15 +835,21 @@ impl Browser {
                 }
             }
             UserEvent::Loading(id, started, url) => {
+                self.flush_blocked_counter();
                 let Some(i) = self.index(id) else { return };
                 let prev_new = omnibox::is_newtab(&self.tabs[i].url);
                 let now_new = omnibox::is_newtab(&url);
                 let t = &mut self.tabs[i];
                 t.loading = started;
                 t.url = url;
-                if !started && !t.private && t.url.starts_with("http") && !omnibox::is_internal(&t.url) {
-                    if let Ok(g) = self.storage.lock() {
-                        let _ = g.add_history(&t.url, &t.title);
+                if !started {
+                    if self.settings.adblock_enabled {
+                        engine::inject_cosmetic_filters(&t.webview, &self.blocker, &t.url);
+                    }
+                    if !t.private && t.url.starts_with("http") && !omnibox::is_internal(&t.url) {
+                        if let Ok(g) = self.storage.lock() {
+                            let _ = g.add_history(&t.url, &t.title);
+                        }
                     }
                 }
                 if i == self.active && prev_new != now_new {
@@ -765,12 +881,11 @@ impl Browser {
         let _ = self.new_tab(target_url, false);
     }
 
-    fn ipc(&mut self, msg: &str) {
-        let (cmd, arg) = msg.split_once(':').unwrap_or((msg, ""));
-        let id: u32 = arg.parse().unwrap_or(0);
+    fn dispatch_command(&mut self, cmd: UiCommand) {
         match cmd {
-            "ready" => self.sync_ui(),
-            "win" => match arg {
+            UiCommand::Ready => self.sync_ui(),
+            UiCommand::FocusOmnibox => self.focus_omnibox(),
+            UiCommand::Window { action } => match action.as_str() {
                 "min" => {
                     self.hide_menu();
                     self.window.set_minimized(true);
@@ -801,8 +916,52 @@ impl Browser {
                 }
                 _ => {}
             },
-            "focus_url" => self.focus_omnibox(),
-            "key_close" => {
+            UiCommand::Menu { action } => match action.as_str() {
+                "toggle" => self.open_menu(),
+                "close" => self.hide_menu(),
+                "expand" => self.position_menu(true),
+                "collapse" => self.position_menu(false),
+                _ => {}
+            },
+            UiCommand::Navigate { input } => {
+                let url = omnibox::resolve_with_engine(&input, &self.settings.search_engine);
+                if let Some(t) = self.tabs.get(self.active) {
+                    let _ = t.webview.load_url(&url);
+                }
+            }
+            UiCommand::Home => {
+                if let Some(t) = self.tabs.get(self.active) {
+                    let _ = t.webview.load_url(HOME);
+                }
+            }
+            UiCommand::Back => {
+                if let Some(t) = self.tabs.get(self.active) {
+                    engine::go_back(&t.webview);
+                }
+            }
+            UiCommand::Forward => {
+                if let Some(t) = self.tabs.get(self.active) {
+                    engine::go_forward(&t.webview);
+                }
+            }
+            UiCommand::Reload => {
+                if let Some(t) = self.tabs.get(self.active) {
+                    engine::reload(&t.webview);
+                }
+            }
+            UiCommand::Stop => {
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    engine::stop(&t.webview);
+                    t.loading = false;
+                }
+                self.sync_ui();
+            }
+            UiCommand::NewTab { private } => {
+                let _ = self.new_tab(HOME, private);
+            }
+            UiCommand::PreCloseTab { id } => self.preclose_tab(id),
+            UiCommand::CloseTab { id } => self.close_tab(id),
+            UiCommand::KeyCloseActive => {
                 if let Some(t) = self.tabs.get(self.active) {
                     let tid = t.id;
                     if self.settings.vertical_tabs || self.tabs.len() <= 1 {
@@ -812,66 +971,75 @@ impl Browser {
                     }
                 }
             }
-            "tab" => {
+            UiCommand::SwitchTab { id } => self.switch_to(id),
+            UiCommand::CycleTab { delta } => {
                 if self.tabs.is_empty() {
                     return;
                 }
-                if arg == "next" {
-                    self.active = (self.active + 1) % self.tabs.len();
-                    self.show_active();
-                } else if arg == "prev" {
-                    self.active = if self.active == 0 { self.tabs.len() - 1 } else { self.active - 1 };
-                    self.show_active();
-                } else if let Some(n) = arg.strip_prefix("idx:").and_then(|s| s.parse::<usize>().ok()) {
-                    let target = if n == 9 { self.tabs.len() - 1 } else { (n - 1).min(self.tabs.len() - 1) };
-                    self.active = target;
-                    self.show_active();
-                }
-            }
-            "menu" => match arg {
-                "toggle" => self.open_menu(),
-                "close" => self.hide_menu(),
-                "expand:1" => self.position_menu(true),
-                "expand:0" => self.position_menu(false),
-                _ => {}
-            },
-            "nav" | "home" => {
-                let url = if cmd == "home" {
-                    HOME.to_string()
+                let len = self.tabs.len();
+                self.active = if delta >= 0 {
+                    (self.active + 1) % len
+                } else if self.active == 0 {
+                    len - 1
                 } else {
-                    omnibox::resolve_with_engine(arg, &self.settings.search_engine)
+                    self.active - 1
                 };
-                if let Some(t) = self.tabs.get(self.active) {
-                    let _ = t.webview.load_url(&url);
+                self.show_active();
+            }
+            UiCommand::SelectTabIndex { index } => {
+                if self.tabs.is_empty() || index == 0 {
+                    return;
+                }
+                let target = if index >= 9 {
+                    self.tabs.len() - 1
+                } else {
+                    (index - 1).min(self.tabs.len() - 1)
+                };
+                self.active = target;
+                self.show_active();
+            }
+            UiCommand::ReopenClosed => {
+                if let Some(last_url) = self.closed_tabs.pop() {
+                    let _ = self.new_tab(&last_url, false);
                 }
             }
-            "open" => match arg {
+            UiCommand::OpenInternal { page } => match page.as_str() {
                 "settings" => self.open_or_focus_internal(SETTINGS_URL),
                 "history" => self.open_or_focus_internal(HISTORY_URL),
                 "bookmarks" => self.open_or_focus_internal(BOOKMARKS_URL),
                 _ => {}
             },
-            "bookmark" => {
-                if arg == "toggle" {
-                    if let Some(t) = self.tabs.get(self.active) {
-                        if !omnibox::is_internal(&t.url) {
-                            if let Ok(g) = self.storage.lock() {
-                                g.toggle_bookmark(&t.url, &t.title);
-                            }
+            UiCommand::ToggleBookmark => {
+                if let Some(t) = self.tabs.get(self.active) {
+                    if !omnibox::is_internal(&t.url) {
+                        if let Ok(g) = self.storage.lock() {
+                            g.toggle_bookmark(&t.url, &t.title);
                         }
-                    }
-                } else if let Some(del_id) = arg.strip_prefix("del:").and_then(|s| s.parse::<i64>().ok()) {
-                    if let Ok(g) = self.storage.lock() {
-                        g.delete_bookmark(del_id);
                     }
                 }
                 self.layout();
                 self.sync_ui();
             }
-            "zoom" => {
+            UiCommand::DeleteBookmark { id } => {
+                if let Ok(g) = self.storage.lock() {
+                    g.delete_bookmark(id);
+                }
+                self.layout();
+                self.sync_ui();
+            }
+            UiCommand::ToggleBookmarksBar => {
+                self.settings.bookmarks_bar = if self.show_bookmarks_bar() { "never".into() } else { "always".into() };
+                if let Ok(g) = self.storage.lock() {
+                    let _ = g.save_settings(&self.settings);
+                }
+                self.last_layout.set((0, 0, 0, 0));
+                self.layout();
+                self.sync_ui();
+            }
+            UiCommand::Zoom { action } => {
                 const STEPS: &[u32] = &[25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
                 let cur = self.tabs.get(self.active).map_or(100, |t| t.zoom);
-                match arg {
+                match action.as_str() {
                     "in" => {
                         let next = STEPS.iter().copied().find(|&s| s > cur).unwrap_or(300);
                         self.set_zoom(next);
@@ -884,21 +1052,7 @@ impl Browser {
                     _ => {}
                 }
             }
-            "reopen" => {
-                if let Some(last_url) = self.closed_tabs.pop() {
-                    let _ = self.new_tab(&last_url, false);
-                }
-            }
-            "bmbar" if arg == "toggle" => {
-                self.settings.bookmarks_bar = if self.show_bookmarks_bar() { "never".into() } else { "always".into() };
-                if let Ok(g) = self.storage.lock() {
-                    let _ = g.save_settings(&self.settings);
-                }
-                self.last_layout.set((0, 0, 0, 0));
-                self.layout();
-                self.sync_ui();
-            }
-            "fullscreen" => {
+            UiCommand::Fullscreen => {
                 let next = if self.window.fullscreen().is_some() {
                     None
                 } else {
@@ -906,41 +1060,24 @@ impl Browser {
                 };
                 self.window.set_fullscreen(next);
             }
-            "newwin" => {
+            UiCommand::NewWindow => {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).spawn();
                 }
             }
-            "downloads" => {
+            UiCommand::Downloads => {
                 if let Some(home) = std::env::var_os("USERPROFILE") {
                     let dl = std::path::PathBuf::from(home).join("Downloads");
                     let _ = std::process::Command::new("explorer.exe").arg(dl).spawn();
                 }
             }
-            "clear" if arg == "data" => {
+            UiCommand::ClearData => {
                 if let Ok(g) = self.storage.lock() {
                     g.clear_history();
                 }
                 self.open_or_focus_internal(HISTORY_URL);
             }
-            "print" => self.eval_active("window.print()"),
-            "back" => self.eval_active("history.back()"),
-            "fwd" => self.eval_active("history.forward()"),
-            "reload" => self.eval_active("location.reload()"),
-            "stop" => {
-                self.eval_active("window.stop()");
-                if let Some(t) = self.tabs.get_mut(self.active) {
-                    t.loading = false;
-                }
-                self.sync_ui();
-            }
-            "new" | "newp" => {
-                let _ = self.new_tab(HOME, cmd == "newp");
-            }
-            "preclose" => self.preclose_tab(id),
-            "close" => self.close_tab(id),
-            "switch" => self.switch_to(id),
-            _ => {}
+            UiCommand::Print => self.eval_active("window.print()"),
         }
     }
 }

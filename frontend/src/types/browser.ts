@@ -1,0 +1,115 @@
+export type ThemeMode = 'dark' | 'midnight' | 'light';
+export type BookmarksBarMode = 'newtab' | 'always' | 'never';
+export type StartupMode = 'newtab' | 'continue' | 'custom';
+export type SearchEngineId = 'google' | 'duckduckgo' | 'brave' | 'bing';
+
+export interface AppSettings {
+  profile_name: string;
+  startup_mode: StartupMode;
+  startup_urls: string;
+  newtab_shows: 'dashboard' | 'blank';
+  theme: ThemeMode;
+  bookmarks_bar: BookmarksBarMode;
+  show_tab_search: boolean;
+  show_home_button: boolean;
+  autocomplete: boolean;
+  ac_history: boolean;
+  ac_bookmarks: boolean;
+  ac_quick_cmds: boolean;
+  search_engine: SearchEngineId;
+  vertical_tabs: boolean;
+  hide_tab_close: boolean;
+  middle_click_close: boolean;
+  scrollable_tabs: boolean;
+  tab_hover_mode: 'card' | 'none';
+  inactive_tabs_dim: boolean;
+  adblock_enabled: boolean;
+  https_upgrade: boolean;
+  strip_tracking: boolean;
+  clear_on_exit: boolean;
+  trackers_blocked: number;
+}
+
+export interface TabInfo {
+  id: number;
+  title: string;
+  url: string;
+  private: boolean;
+  loading: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+}
+
+export interface BookmarkItem {
+  id: number;
+  url: string;
+  title: string;
+}
+
+export interface HistoryItem {
+  id: number;
+  url: string;
+  title: string;
+  visited_at: number;
+}
+
+export interface BrowserState {
+  tabs: TabInfo[];
+  active: number | null;
+  url: string;
+  private: boolean;
+  loading: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+  zoom: number;
+  bookmarked: boolean;
+  bookmarks: BookmarkItem[];
+  show_bookmarks_bar: boolean;
+  menu_open: boolean;
+  maximized: boolean;
+  settings: AppSettings;
+}
+
+export interface MenuState {
+  zoom: number;
+  history: HistoryItem[];
+  resetSub?: boolean;
+}
+
+export type WindowAction =
+  | 'min'
+  | 'max'
+  | 'close'
+  | 'drag'
+  | 'resize_n'
+  | 'resize_nw'
+  | 'resize_ne';
+
+export type UiCommand =
+  | { type: 'Ready' }
+  | { type: 'Navigate'; input: string }
+  | { type: 'Back' }
+  | { type: 'Forward' }
+  | { type: 'Reload' }
+  | { type: 'Stop' }
+  | { type: 'Home' }
+  | { type: 'NewTab'; private: boolean }
+  | { type: 'PreCloseTab'; id: number }
+  | { type: 'CloseTab'; id: number }
+  | { type: 'SwitchTab'; id: number }
+  | { type: 'CycleTab'; delta: number }
+  | { type: 'SelectTabIndex'; index: number }
+  | { type: 'ReopenClosed' }
+  | { type: 'FocusOmnibox' }
+  | { type: 'OpenInternal'; page: 'settings' | 'history' | 'bookmarks' }
+  | { type: 'ToggleBookmark' }
+  | { type: 'DeleteBookmark'; id: number }
+  | { type: 'ToggleBookmarksBar' }
+  | { type: 'Zoom'; action: 'in' | 'out' | 'reset' }
+  | { type: 'Fullscreen' }
+  | { type: 'NewWindow' }
+  | { type: 'Downloads' }
+  | { type: 'ClearData' }
+  | { type: 'Print' }
+  | { type: 'Menu'; action: 'toggle' | 'close' | 'expand' | 'collapse' }
+  | { type: 'Window'; action: WindowAction };

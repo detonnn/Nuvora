@@ -9,6 +9,7 @@ pub struct AdBlocker {
 
 impl AdBlocker {
     /// Bangun engine dari baris-baris filter (format ABP/uBO).
+    #[allow(dead_code)]
     pub fn from_rules(rules: &[String]) -> Self {
         Self::from_list_text(&rules.join("\n"))
     }
@@ -18,6 +19,11 @@ impl AdBlocker {
         let mut fs = FilterSet::new(false);
         fs.add_filter_list(text.to_string(), ParseOptions::default());
         Self { engine: Engine::new_with_filter_set(fs) }
+    }
+
+    /// Engine bawaan Nuvora dengan aturan pemblokir jaringan iklan & pelacak utama.
+    pub fn default_engine() -> Self {
+        Self::from_list_text(include_str!("default_filters.txt"))
     }
 
     /// `req_type`: "script", "image", "stylesheet", "xmlhttprequest", "document", dll.
@@ -86,5 +92,13 @@ mod tests {
         let e = engine();
         assert!(e.hidden_selectors("https://news.com/").contains(&".ad-banner".to_string()));
         assert!(e.cosmetic_css("https://other.org/").is_empty());
+    }
+
+    #[test]
+    fn default_engine_blocks_common_trackers() {
+        let e = AdBlocker::default_engine();
+        assert!(e.should_block("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://example.com/", "script"));
+        assert!(e.should_block("https://www.google-analytics.com/analytics.js", "https://example.com/", "script"));
+        assert!(!e.should_block("https://github.com/assets/app.js", "https://github.com/", "script"));
     }
 }

@@ -55,6 +55,7 @@ pub struct AppSettings {
     pub inactive_tabs_dim: bool,
 
     // Privacy & Shields
+    pub adblock_enabled: bool,
     pub https_upgrade: bool,
     pub strip_tracking: bool,
     pub clear_on_exit: bool,
@@ -83,6 +84,7 @@ impl Default for AppSettings {
             scrollable_tabs: false,
             tab_hover_mode: "card".into(),
             inactive_tabs_dim: true,
+            adblock_enabled: true,
             https_upgrade: true,
             strip_tracking: true,
             clear_on_exit: false,
