@@ -1,6 +1,10 @@
 # Nuvora
 
 <p align="center">
+  <img src="ui/logo.png" alt="Nuvora Browser Logo" width="180"/>
+</p>
+
+<p align="center">
   <strong>A Modern Browser. A Better Way to Explore.</strong>
 </p>
 
@@ -30,8 +34,6 @@ Nuvora aims to deliver:
 
 ## Technology Stack
 
-The planned technology stack includes:
-
 | Technology | Purpose |
 |---|---|
 | Rust | Application core and backend |
@@ -43,8 +45,6 @@ The planned technology stack includes:
 *The technology stack is evolving as the project develops. Not all planned technologies have been integrated yet.*
 
 ## Project Structure
-
-Current project organization:
 
 ```text
 nuvora/
@@ -70,4 +70,77 @@ nuvora/
 │
 ├── build.rs
 ├── Cargo.toml
-├──
+├── Cargo.lock
+└── .gitignore
+```
+
+## Development
+
+### Prerequisites
+
+- Rust
+- Cargo
+- Git
+- Node.js and npm (for the planned React/Vite frontend)
+
+### Clone the Repository
+
+```bash
+git clone https://github.com/YOUR_USERNAME/nuvora.git
+cd nuvora
+```
+
+### Run the Application
+
+```bash
+cargo run
+```
+
+### Run Tests
+
+```bash
+cargo test
+```
+
+*Frontend development commands will be documented when the React and Vite integration is implemented.*
+
+## Roadmap
+
+- [x] Initial Rust project structure
+- [x] Browser module foundation
+- [x] Omnibox implementation foundation
+- [x] Tab management foundation
+- [x] Privacy module foundation
+- [x] Initial browser UI
+- [ ] Modern React + TypeScript frontend
+- [ ] Tailwind CSS integration
+- [ ] Custom browser title bar
+- [ ] Improved tab management
+- [ ] Chromium-based rendering integration
+- [ ] Enhanced privacy controls
+- [ ] Performance optimization
+- [ ] Production-ready desktop release
+
+## Contributing
+
+Nuvora is an evolving project. Suggestions, bug reports, and contributions are welcome.
+
+If you have ideas to improve Nuvora, feel free to open an issue or submit a pull request.
+
+## Project Status
+
+**Early Development**
+
+Nuvora is actively being developed. Features, architecture, and implementation details may change as the project evolves.
+
+## License
+
+License information will be added once the project's licensing terms are established.
+
+---
+
+<p align="center">
+  <img src="ui/logo.png" alt="Nuvora" width="48"/>
+  <br/>
+  <strong>Nuvora — Explore Beyond.</strong>
+</p>
