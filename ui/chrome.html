@@ -1,0 +1,64 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0;font:13px system-ui,-apple-system,"Segoe UI",sans-serif}
+body{background:#18191d;color:#e3e5e8;user-select:none;overflow:hidden}
+#tabs{display:flex;height:38px;padding:6px 8px 0;gap:3px;align-items:flex-end}
+.tab{display:flex;align-items:center;gap:6px;max-width:220px;min-width:68px;flex:1;height:32px;padding:0 10px;background:#22242a;border-radius:8px 8px 0 0;color:#a8acb3;transition:background .12s}
+.tab:hover{background:#2a2c34;color:#e3e5e8}
+.tab.active{background:#30323a;color:#fff}
+.tab.private{box-shadow:inset 0 2px #8b5cf6}
+.tab span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:12px}
+.x,.add{border:0;background:none;color:#9aa0a6;border-radius:5px;width:20px;height:20px;cursor:pointer;display:grid;place-items:center}
+.x:hover,.add:hover{background:rgba(255,255,255,.12);color:#fff}
+.add{font-size:17px;margin:0 0 6px 4px;width:26px;height:26px}
+#bar{display:flex;gap:6px;align-items:center;height:42px;padding:0 10px;background:#30323a;border-bottom:1px solid #1f2025}
+.n{background:none;border:0;color:#c9cdd4;width:30px;height:30px;border-radius:7px;font-size:15px;cursor:pointer;display:grid;place-items:center}
+.n:hover{background:rgba(255,255,255,.1);color:#fff}
+.omni{flex:1;height:30px;border-radius:15px;border:1px solid #444752;background:#1e1f24;display:flex;align-items:center;padding:0 10px;gap:8px}
+.omni:focus-within{border-color:#fb542b;background:#18191e}
+body.priv .omni:focus-within{border-color:#8b5cf6}
+.g-ico{width:16px;height:16px;border-radius:50%;background:#fff;color:#4285f4;font-weight:800;font-size:11px;display:grid;place-items:center;flex-shrink:0}
+#url{flex:1;height:100%;border:0;background:none;color:#f1f3f5;outline:none;font-size:13px}
+#url::placeholder{color:#8e949e}
+.shield{font-size:13px;color:#fb542b;padding:0 4px}
+body.priv .shield{color:#a78bfa}
+</style></head><body>
+<div id="tabs"></div>
+<div id="bar">
+ <button class="n" onclick="s('back')" title="Back">&#8592;</button>
+ <button class="n" onclick="s('fwd')" title="Forward">&#8594;</button>
+ <button class="n" id="rl" title="Reload / Stop">&#10227;</button>
+ <button class="n" onclick="s('home')" title="Home">&#8962;</button>
+ <div class="omni">
+  <div class="g-ico">G</div>
+  <input id="url" spellcheck="false" placeholder="Search Google or type a URL">
+  <span class="shield" title="Brows Shields">&#128737;</span>
+ </div>
+ <button class="n" onclick="s('newp')" title="Tab Private (Ctrl+Shift+N)">&#128374;</button>
+</div>
+<script>
+const s=m=>window.ipc.postMessage(m),$=id=>document.getElementById(id);
+const T=$('tabs'),U=$('url'),R=$('rl');let st={};
+const isNew=u=>!u||u.startsWith('http://brows.newtab')||u.startsWith('brows://newtab');
+window.focusUrl=()=>{U.focus();U.select()};
+window.render=d=>{st=d;T.innerHTML='';
+ d.tabs.forEach(t=>{const e=document.createElement('div');
+  e.className='tab'+(t.id===d.active?' active':'')+(t.private?' private':'');
+  e.onmousedown=ev=>s((ev.button===1?'close:':'switch:')+t.id);
+  const l=document.createElement('span');
+  const label=isNew(t.url)?'New Tab':(t.title||t.url);
+  l.textContent=(t.loading?'\u23F3 ':'')+(t.private?'\uD83D\uDD76 ':'')+label;l.title=t.url;
+  const x=document.createElement('button');x.className='x';x.textContent='\u00D7';
+  x.onmousedown=ev=>{ev.stopPropagation();s('close:'+t.id)};
+  e.append(l,x);T.append(e)});
+ const a=document.createElement('button');a.className='add';a.textContent='+';a.title='Tab baru (Ctrl+T)';a.onclick=()=>s('new');T.append(a);
+ if(document.activeElement!==U)U.value=isNew(d.url)?'':d.url;
+ document.body.classList.toggle('priv',d.private);
+ R.innerHTML=d.loading?'&#10005;':'&#10227;';R.onclick=()=>s(d.loading?'stop':'reload')};
+U.onkeydown=e=>{if(e.key==='Enter'){s('nav:'+U.value);U.blur()}else if(e.key==='Escape'){U.value=isNew(st.url)?'':(st.url||'');U.blur()}};
+U.onfocus=()=>U.select();
+document.onkeydown=e=>{if(!e.ctrlKey)return;const k=e.key.toLowerCase();
+ if(k==='t')s('new');else if(k==='n'&&e.shiftKey)s('newp');else if(k==='w')s('close:'+st.active);
+ else if(k==='l')U.focus();else if(k==='r')s('reload');else return;e.preventDefault()};
+s('ready');
+</script></body></html>
