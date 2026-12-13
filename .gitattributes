@@ -1,0 +1,4 @@
+* text=auto
+*.rs linguist-language=Rust
+*.ts linguist-language=TypeScript
+*.tsx linguist-language=TypeScript
