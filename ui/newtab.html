@@ -3,166 +3,343 @@
 <head>
 <meta charset="utf-8">
 <title>New Tab</title>
+<link rel="icon" href="/logo.png">
 <style>
-*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
-html,body{height:100%;overflow:hidden;color:#f1f3f5;background:#141519}
-#bg{position:fixed;inset:0;background-size:cover;background-position:center;transition:opacity .25s ease;z-index:0}
-#bg::after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 50% 35%,rgba(0,0,0,.15),rgba(0,0,0,.62))}
-.wrap{position:relative;z-index:1;height:100%;display:flex;flex-direction:column;justify-content:space-between;padding:24px 32px}
-.top{display:flex;justify-content:flex-end}
-.icon-btn{width:36px;height:36px;border-radius:10px;border:1px solid rgba(255,255,255,.12);background:rgba(24,25,30,.65);backdrop-filter:blur(10px);color:#e2e4e9;cursor:pointer;display:grid;place-items:center;font-size:17px}
-.icon-btn:hover{background:rgba(45,47,56,.85);border-color:rgba(255,255,255,.25)}
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+html, body { height: 100%; overflow: hidden; color: #f1f3f5; background: #101115; user-select: none; }
+svg { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.75; fill: none; stroke-linecap: round; stroke-linejoin: round; }
 
-.center{display:flex;flex-direction:column;align-items:center;gap:28px;margin-top:-40px}
-.shortcuts{display:flex;flex-wrap:wrap;justify-content:center;gap:18px;max-width:640px}
-.tile{display:flex;flex-direction:column;align-items:center;gap:8px;width:76px;text-decoration:none;color:#e8eaed;cursor:pointer}
-.tile-ico{width:54px;height:54px;border-radius:14px;background:rgba(34,36,44,.78);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);display:grid;place-items:center;font-size:22px;font-weight:700;transition:transform .15s,background .15s,border-color .15s}
-.tile:hover .tile-ico{transform:translateY(-3px);background:rgba(52,55,66,.92);border-color:rgba(255,255,255,.24)}
-.tile span{font-size:12px;opacity:.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:76px}
+#bg { position: fixed; inset: 0; background-size: cover; background-position: center; transition: background-image .3s ease; z-index: 0; }
+#bg::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(10,11,14,0.38) 0%, rgba(10,11,14,0.22) 45%, rgba(10,11,14,0.72) 100%); }
+body.blank-mode #bg, body.blank-mode .center, body.blank-mode .bottom { display: none; }
 
-.search-box{width:min(580px,90vw);height:48px;border-radius:24px;background:rgba(28,30,36,.82);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.14);display:flex;align-items:center;padding:0 16px;gap:12px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
-.search-box:focus-within{border-color:#fb542b;background:rgba(32,34,42,.95)}
-.g-badge{width:22px;height:22px;border-radius:50%;background:#fff;color:#4285f4;font-weight:800;font-size:14px;display:grid;place-items:center;flex-shrink:0}
-.search-box input{flex:1;background:none;border:0;outline:none;color:#fff;font-size:15px}
-.search-box input::placeholder{color:#9aa0a6}
+.wrap { position: relative; z-index: 1; height: 100%; display: flex; flex-direction: column; justify-content: space-between; padding: 20px 28px; }
+.top { display: flex; justify-content: flex-end; gap: 8px; }
+.top-btn {
+  width: 34px; height: 34px; border-radius: 9px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: rgba(18,19,24,0.55); backdrop-filter: blur(12px);
+  color: #dfe2e8; cursor: pointer; display: grid; place-items: center;
+  transition: background .12s, border-color .12s;
+}
+.top-btn:hover { background: rgba(34,36,44,0.82); border-color: rgba(255,255,255,0.2); }
 
-.bottom{display:flex;justify-content:space-between;align-items:flex-end;gap:16px}
-.stats{display:flex;gap:24px;background:rgba(20,21,26,.65);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:12px 18px}
-.stat-v{font-size:20px;font-weight:700;color:#fb542b}
-.stat-v.sec{color:#a78bfa}
-.stat-l{font-size:11px;color:#b0b5be;margin-top:2px}
-.credit{font-size:11px;color:rgba(255,255,255,.55)}
+.center { display: flex; flex-direction: column; align-items: center; gap: 28px; margin-top: -36px; }
+.shortcuts { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; max-width: 660px; }
+.tile {
+  position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px;
+  width: 74px; text-decoration: none; color: #e8eaed; cursor: pointer;
+}
+.tile-box {
+  width: 52px; height: 52px; border-radius: 13px;
+  background: rgba(24,26,32,0.72); backdrop-filter: blur(14px);
+  border: 1px solid rgba(255,255,255,0.09);
+  display: grid; place-items: center;
+  transition: transform .14s, background .14s, border-color .14s;
+}
+.tile:hover .tile-box { transform: translateY(-2px); background: rgba(38,41,50,0.88); border-color: rgba(255,255,255,0.2); }
+.tile-box img { width: 24px; height: 24px; border-radius: 5px; }
+.tile span { font-size: 11.5px; color: rgba(255,255,255,0.88); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 74px; }
+.tile-del {
+  position: absolute; top: -4px; right: 6px; width: 18px; height: 18px;
+  border-radius: 50%; border: 1px solid rgba(255,255,255,0.18);
+  background: #181a20; color: #bbb; font-size: 11px;
+  display: none; place-items: center; cursor: pointer;
+}
+.tile:hover .tile-del { display: grid; }
+.tile-del:hover { color: #fff; background: #2c2f3a; }
 
-/* Customize Wallpaper Panel */
-#panel{position:fixed;right:24px;top:68px;width:320px;background:rgba(26,27,33,.95);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.14);border-radius:16px;padding:18px;z-index:10;display:none;box-shadow:0 18px 40px rgba(0,0,0,.5)}
-#panel.open{display:block}
-#panel h3{font-size:14px;font-weight:600;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center}
-.presets{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
-.swatch{height:52px;border-radius:10px;border:2px solid transparent;cursor:pointer;position:relative;overflow:hidden}
-.swatch.active{border-color:#fb542b}
-.swatch span{position:absolute;bottom:3px;left:5px;font-size:10px;color:rgba(255,255,255,.85);text-shadow:0 1px 3px #000}
-.sep{height:1px;background:rgba(255,255,255,.1);margin:12px 0}
-.btn-row{display:flex;gap:8px;margin-top:8px}
-.btn{flex:1;height:34px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#eee;font-size:12px;cursor:pointer;display:grid;place-items:center}
-.btn:hover{background:rgba(255,255,255,.15)}
-.btn.pri{background:#fb542b;border-color:#fb542b;color:#fff;font-weight:600}
-.url-in{width:100%;height:34px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(0,0,0,.28);color:#fff;padding:0 10px;font-size:12px;outline:none}
-.url-in:focus{border-color:#fb542b}
+.search-box {
+  width: min(540px, 88vw); height: 44px; border-radius: 12px;
+  background: rgba(22,24,30,0.78); backdrop-filter: blur(18px);
+  border: 1px solid rgba(255,255,255,0.12);
+  display: flex; align-items: center; padding: 0 14px; gap: 11px;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.32);
+  transition: border-color .15s, background .15s;
+}
+.search-box:focus-within { border-color: #a5b4fc; background: rgba(18,20,26,0.92); }
+.search-box svg { color: #9ca3af; width: 16px; height: 16px; flex-shrink: 0; }
+.search-box input { flex: 1; background: none; border: 0; outline: none; color: #f3f4f6; font-size: 14px; }
+.search-box input::placeholder { color: #9ca3af; }
+
+.bottom { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
+.stats-card {
+  background: rgba(16,17,22,0.62); backdrop-filter: blur(14px);
+  border: 1px solid rgba(255,255,255,0.08); border-radius: 12px;
+  padding: 14px 20px;
+}
+.stats-hdr { font-size: 10.5px; font-weight: 600; letter-spacing: 0.8px; color: rgba(255,255,255,0.55); margin-bottom: 8px; }
+.stats-grid { display: flex; gap: 28px; }
+.st-num { font-size: 21px; font-weight: 600; letter-spacing: -0.3px; }
+.st-num.c1 { color: #fb7185; }
+.st-num.c2 { color: #a5b4fc; }
+.st-num.c3 { color: #e5e7eb; }
+.st-lbl { font-size: 11px; color: rgba(255,255,255,0.62); margin-top: 2px; }
+.wp-credit { font-size: 11.5px; color: rgba(255,255,255,0.55); }
+
+/* Wallpaper Drawer */
+#drawer {
+  position: fixed; right: 24px; top: 62px; width: 328px;
+  background: rgba(22,24,30,0.96); backdrop-filter: blur(20px);
+  border: 1px solid rgba(255,255,255,0.12); border-radius: 14px;
+  padding: 16px; z-index: 20; display: none;
+  box-shadow: 0 20px 48px rgba(0,0,0,0.55);
+}
+#drawer.open { display: block; }
+.dr-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; font-size: 13px; font-weight: 600; }
+.wp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+.wp-thumb {
+  height: 56px; border-radius: 8px; border: 2px solid transparent;
+  background-size: cover; background-position: center;
+  cursor: pointer; position: relative; overflow: hidden;
+}
+.wp-thumb.active { border-color: #a5b4fc; }
+.wp-thumb span {
+  position: absolute; inset: auto 0 0 0; padding: 3px 6px;
+  font-size: 10px; color: #eee; background: linear-gradient(transparent, rgba(0,0,0,0.75));
+}
+.dr-sep { height: 1px; background: rgba(255,255,255,0.09); margin: 12px 0; }
+.dr-lbl { font-size: 11.5px; color: #9ca3af; margin-bottom: 6px; }
+.dr-in {
+  width: 100%; height: 32px; border-radius: 7px;
+  border: 1px solid rgba(255,255,255,0.14); background: rgba(0,0,0,0.28);
+  color: #fff; padding: 0 10px; font-size: 12px; outline: none;
+}
+.dr-in:focus { border-color: #a5b4fc; }
+.dr-row { display: flex; gap: 8px; margin-top: 8px; }
+.dr-btn {
+  flex: 1; height: 32px; border-radius: 7px;
+  border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06);
+  color: #e5e7eb; font-size: 12px; cursor: pointer; display: grid; place-items: center; text-decoration: none;
+}
+.dr-btn:hover { background: rgba(255,255,255,0.12); }
+.dr-btn.pri { background: #a5b4fc; border-color: #a5b4fc; color: #111318; font-weight: 600; }
+
+/* Add Shortcut Modal */
+#addModal {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 30;
+  display: none; place-items: center;
+}
+#addModal.open { display: grid; }
+.modal-card {
+  width: 320px; background: #1a1c22; border: 1px solid #2e313c;
+  border-radius: 12px; padding: 18px; display: flex; flex-direction: column; gap: 10px;
+}
+.modal-card h4 { font-size: 14px; font-weight: 600; margin-bottom: 2px; }
 </style>
 </head>
 <body>
 <div id="bg"></div>
 <div class="wrap">
   <div class="top">
-    <button class="icon-btn" id="cfgBtn" title="Customize Wallpaper">&#9881;</button>
+    <button class="top-btn" id="wpBtn" title="Customize background">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+    </button>
+    <a class="top-btn" href="http://brows.internal/settings" title="Browser settings">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    </a>
   </div>
 
   <div class="center">
     <div class="shortcuts" id="tiles"></div>
     <form class="search-box" id="sf">
-      <div class="g-badge">G</div>
-      <input id="q" autocomplete="off" spellcheck="false" placeholder="Search Google or type a URL">
+      <img src="/logo.png" alt="" style="width:19px;height:19px;flex-shrink:0">
+      <input id="q" autocomplete="off" spellcheck="false" placeholder="Ask anything, find anything...">
     </form>
   </div>
 
   <div class="bottom">
-    <div class="stats">
-      <div><div class="stat-v" id="stAds">0</div><div class="stat-l">Trackers &amp; ads blocked</div></div>
-      <div><div class="stat-v sec" id="stPriv">Privacy</div><div class="stat-l">Zero bloat &bull; Lightweight</div></div>
+    <div class="stats-card">
+      <div class="stats-hdr">STATS</div>
+      <div class="stats-grid">
+        <div><div class="st-num c1" id="stBlocked">0</div><div class="st-lbl">Trackers &amp; ads blocked</div></div>
+        <div><div class="st-num c2" id="stSaved">0 KB</div><div class="st-lbl">Bandwidth saved</div></div>
+        <div><div class="st-num c3" id="stTime">0s</div><div class="st-lbl">Time saved</div></div>
+      </div>
     </div>
-    <div class="credit" id="wpLabel">Obsidian Ember</div>
+    <div class="wp-credit" id="wpLabel">Sahara Dusk</div>
   </div>
 </div>
 
-<div id="panel">
-  <h3><span>Customize Wallpaper</span><button class="icon-btn" style="width:26px;height:26px;font-size:13px" id="closeP">&times;</button></h3>
-  <div class="presets" id="presets"></div>
-  <div class="sep"></div>
-  <div style="font-size:12px;color:#b0b5be;margin-bottom:6px">Wallpaper Manual (Upload / URL)</div>
-  <input class="url-in" id="wpUrl" placeholder="Tempel URL gambar (https://...)">
-  <div class="btn-row">
-    <button class="btn pri" id="applyUrl">Pakai URL</button>
-    <label class="btn" style="cursor:pointer">Upload File<input type="file" id="wpFile" accept="image/*" hidden></label>
+<div id="drawer">
+  <div class="dr-hdr">
+    <span>Background Image</span>
+    <button class="top-btn" style="width:26px;height:26px" id="closeDr">
+      <svg viewBox="0 0 24 24" style="width:13px;height:13px"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
   </div>
+  <div class="wp-grid" id="wpGrid"></div>
+  <div class="dr-sep"></div>
+  <div class="dr-lbl">Custom background (Upload or Image URL)</div>
+  <input class="dr-in" id="wpUrl" placeholder="https://example.com/wallpaper.jpg">
+  <div class="dr-row">
+    <button class="dr-btn pri" id="applyUrl">Apply URL</button>
+    <label class="dr-btn">Upload Image<input type="file" id="wpFile" accept="image/*" hidden></label>
+  </div>
+  <div class="dr-sep"></div>
+  <a class="dr-btn" href="http://brows.internal/settings">Open Full Browser Settings</a>
+</div>
+
+<div id="addModal">
+  <form class="modal-card" id="addForm">
+    <h4>Add shortcut</h4>
+    <input class="dr-in" id="scName" placeholder="Name (e.g. YouTube)" required>
+    <input class="dr-in" id="scUrl" placeholder="URL (e.g. youtube.com)" required>
+    <div class="dr-row">
+      <button type="button" class="dr-btn" id="cancelSc">Cancel</button>
+      <button type="submit" class="dr-btn pri">Save</button>
+    </div>
+  </form>
 </div>
 
 <script>
-const SITES=[
-  {n:'Google',u:'https://www.google.com/',c:'#4285f4',i:'G'},
-  {n:'YouTube',u:'https://www.youtube.com/',c:'#ff0033',i:'▶'},
-  {n:'GitHub',u:'https://github.com/',c:'#24292f',i:'⌥'},
-  {n:'Gemini',u:'https://gemini.google.com/',c:'#8e75ff',i:'✦'},
-  {n:'Wikipedia',u:'https://www.wikipedia.org/',c:'#4b5563',i:'W'},
-  {n:'Reddit',u:'https://www.reddit.com/',c:'#ff4500',i:'r/'}
+const DEFAULT_SITES = [
+  { n: 'YouTube', u: 'https://www.youtube.com/' },
+  { n: 'Google',  u: 'https://www.google.com/' },
+  { n: 'GitHub',  u: 'https://github.com/' },
+  { n: 'Gemini',  u: 'https://gemini.google.com/' },
+  { n: 'Claude',  u: 'https://claude.ai/' },
+  { n: 'Reddit',  u: 'https://www.reddit.com/' }
 ];
-const PRESETS=[
-  {id:'ember',name:'Obsidian Ember',css:'radial-gradient(circle at 20% 20%,#5c1d12 0%,transparent 45%),radial-gradient(circle at 80% 75%,#7c2d12 0%,transparent 50%),linear-gradient(135deg,#121014,#221417,#141519)'},
-  {id:'aurora',name:'Midnight Aurora',css:'radial-gradient(circle at 25% 25%,#0f766e 0%,transparent 45%),radial-gradient(circle at 75% 70%,#312e81 0%,transparent 50%),linear-gradient(135deg,#090d16,#0f172a)'},
-  {id:'dusk',name:'Cyber Dusk',css:'radial-gradient(circle at 30% 20%,#701a75 0%,transparent 48%),radial-gradient(circle at 80% 80%,#991b1b 0%,transparent 48%),linear-gradient(135deg,#130f1a,#1f1221)'},
-  {id:'ocean',name:'Oceanic Depth',css:'radial-gradient(circle at 70% 20%,#0369a1 0%,transparent 48%),radial-gradient(circle at 20% 80%,#1e3a8a 0%,transparent 50%),linear-gradient(135deg,#08101c,#0c192c)'},
-  {id:'forest',name:'Deep Forest',css:'radial-gradient(circle at 30% 30%,#14532d 0%,transparent 50%),radial-gradient(circle at 80% 75%,#064e3b 0%,transparent 50%),linear-gradient(135deg,#09120e,#101c16)'},
-  {id:'slate',name:'Minimal Slate',css:'linear-gradient(160deg,#18191e,#22242c)'}
+const WALLPAPERS = [
+  { id: 'dunes', name: 'Sahara Dusk',   img: 'url("/wallpapers/dunes.jpg")' },
+  { id: 'alps',  name: 'Blue Hour Alps',img: 'url("/wallpapers/alps.jpg")' },
+  { id: 'ocean', name: 'Twilight Coast',img: 'url("/wallpapers/ocean.jpg")' },
+  { id: 'city',  name: 'Midnight Skyline', img: 'url("/wallpapers/city.jpg")' },
+  { id: 'minimal', name: 'Matte Obsidian', img: 'linear-gradient(160deg,#121318,#191b22)' }
 ];
 
-const tiles=document.getElementById('tiles');
-SITES.forEach(s=>{
-  const a=document.createElement('a');a.className='tile';a.href=s.u;
-  a.innerHTML=`<div class="tile-ico" style="color:${s.c}">${s.i}</div><span>${s.n}</span>`;
-  tiles.append(a);
-});
-
-const bg=document.getElementById('bg'),wpLabel=document.getElementById('wpLabel'),presetsEl=document.getElementById('presets');
-function applyWallpaper(cfg){
-  if(cfg.type==='custom'&&cfg.val){
-    bg.style.backgroundImage=`url("${cfg.val}")`;
-    wpLabel.textContent=cfg.name||'Custom Wallpaper';
-  }else{
-    const p=PRESETS.find(x=>x.id===cfg.val)||PRESETS[0];
-    bg.style.backgroundImage=p.css;
-    wpLabel.textContent=p.name;
-  }
-  document.querySelectorAll('.swatch').forEach(el=>el.classList.toggle('active',cfg.type!=='custom'&&el.dataset.id===cfg.val));
-}
-function saveWp(cfg){
-  try{localStorage.setItem('brows_wp',JSON.stringify(cfg))}catch(e){}
-  applyWallpaper(cfg);
-}
-
-PRESETS.forEach(p=>{
-  const d=document.createElement('div');d.className='swatch';d.dataset.id=p.id;
-  d.style.background=p.css;
-  d.innerHTML=`<span>${p.name.split(' ')[0]}</span>`;
-  d.onclick=()=>saveWp({type:'preset',val:p.id});
-  presetsEl.append(d);
-});
-
-let saved={type:'preset',val:'ember'};
-try{const raw=localStorage.getItem('brows_wp');if(raw)saved=JSON.parse(raw)}catch(e){}
-applyWallpaper(saved);
-
-const panel=document.getElementById('panel');
-document.getElementById('cfgBtn').onclick=()=>panel.classList.toggle('open');
-document.getElementById('closeP').onclick=()=>panel.classList.remove('open');
-
-document.getElementById('applyUrl').onclick=()=>{
-  const u=document.getElementById('wpUrl').value.trim();
-  if(u)saveWp({type:'custom',val:u,name:'Custom URL'});
+let searchEngine = 'google';
+const SEARCH_URLS = {
+  google: 'https://www.google.com/search?q=',
+  duckduckgo: 'https://duckduckgo.com/?q=',
+  brave: 'https://search.brave.com/search?q=',
+  bing: 'https://www.bing.com/search?q='
 };
-document.getElementById('wpFile').onchange=e=>{
-  const f=e.target.files[0];if(!f)return;
-  const r=new FileReader();
-  r.onload=()=>{saveWp({type:'custom',val:r.result,name:f.name})};
+
+function loadSites() {
+  try {
+    const r = localStorage.getItem('nuvora_sites');
+    if (r) return JSON.parse(r);
+  } catch {}
+  return DEFAULT_SITES;
+}
+function saveSites(list) {
+  try { localStorage.setItem('nuvora_sites', JSON.stringify(list)); } catch {}
+  renderSites();
+}
+
+function renderSites() {
+  const box = document.getElementById('tiles');
+  box.innerHTML = '';
+  const list = loadSites();
+  list.forEach((s, idx) => {
+    const a = document.createElement('a');
+    a.className = 'tile';
+    a.href = s.u;
+    let host = '';
+    try { host = new URL(s.u).hostname; } catch {}
+    a.innerHTML = `<div class="tile-box"><img src="https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64" onerror="this.style.opacity=0.3"></div><span>${s.n.replace(/</g,'&lt;')}</span>`;
+    const del = document.createElement('button');
+    del.className = 'tile-del';
+    del.textContent = '×';
+    del.title = 'Remove shortcut';
+    del.onclick = ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      const next = loadSites(); next.splice(idx, 1); saveSites(next);
+    };
+    a.append(del);
+    box.append(a);
+  });
+  if (list.length < 10) {
+    const add = document.createElement('div');
+    add.className = 'tile';
+    add.innerHTML = '<div class="tile-box"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></div><span>Add site</span>';
+    add.onclick = () => document.getElementById('addModal').classList.add('open');
+    box.append(add);
+  }
+}
+renderSites();
+
+document.getElementById('cancelSc').onclick = () => document.getElementById('addModal').classList.remove('open');
+document.getElementById('addForm').onsubmit = e => {
+  e.preventDefault();
+  const n = document.getElementById('scName').value.trim();
+  let u = document.getElementById('scUrl').value.trim();
+  if (!n || !u) return;
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  const list = loadSites(); list.push({ n, u }); saveSites(list);
+  document.getElementById('scName').value = '';
+  document.getElementById('scUrl').value = '';
+  document.getElementById('addModal').classList.remove('open');
+};
+
+const bg = document.getElementById('bg'), wpLabel = document.getElementById('wpLabel'), grid = document.getElementById('wpGrid');
+function applyWp(cfg) {
+  if (cfg.type === 'custom' && cfg.val) {
+    bg.style.backgroundImage = `url("${cfg.val}")`;
+    wpLabel.textContent = cfg.name || 'Custom Background';
+  } else {
+    const p = WALLPAPERS.find(x => x.id === cfg.val) || WALLPAPERS[0];
+    bg.style.backgroundImage = p.img;
+    wpLabel.textContent = p.name;
+  }
+  document.querySelectorAll('.wp-thumb').forEach(el => el.classList.toggle('active', cfg.type !== 'custom' && el.dataset.id === cfg.val));
+}
+function setWp(cfg) {
+  try { localStorage.setItem('nuvora_wp', JSON.stringify(cfg)); } catch {}
+  applyWp(cfg);
+}
+
+WALLPAPERS.forEach(w => {
+  const el = document.createElement('div');
+  el.className = 'wp-thumb'; el.dataset.id = w.id;
+  el.style.backgroundImage = w.img;
+  el.innerHTML = `<span>${w.name.split(' ')[0]}</span>`;
+  el.onclick = () => setWp({ type: 'preset', val: w.id });
+  grid.append(el);
+});
+
+let curWp = { type: 'preset', val: 'dunes' };
+try {
+  const raw = localStorage.getItem('nuvora_wp');
+  if (raw) curWp = JSON.parse(raw);
+} catch {}
+applyWp(curWp);
+
+const dr = document.getElementById('drawer');
+document.getElementById('wpBtn').onclick = () => dr.classList.toggle('open');
+document.getElementById('closeDr').onclick = () => dr.classList.remove('open');
+document.getElementById('applyUrl').onclick = () => {
+  const u = document.getElementById('wpUrl').value.trim();
+  if (u) setWp({ type: 'custom', val: u, name: 'Custom Image' });
+};
+document.getElementById('wpFile').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = () => setWp({ type: 'custom', val: r.result, name: f.name });
   r.readAsDataURL(f);
 };
 
-document.getElementById('sf').onsubmit=e=>{
+fetch('/api/settings').then(r => r.json()).then(cfg => {
+  searchEngine = cfg.search_engine || 'google';
+  if (cfg.newtab_shows === 'blank') document.body.classList.add('blank-mode');
+  const n = cfg.trackers_blocked || 0;
+  document.getElementById('stBlocked').textContent = n.toLocaleString();
+  const kb = n * 32;
+  document.getElementById('stSaved').textContent = kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb + ' KB';
+  const sec = Math.round(n * 0.05);
+  document.getElementById('stTime').textContent = sec >= 60 ? Math.round(sec / 60) + ' min' : sec + 's';
+}).catch(() => {});
+
+document.getElementById('sf').onsubmit = e => {
   e.preventDefault();
-  const v=document.getElementById('q').value.trim();
-  if(!v)return;
-  if(!/\s/.test(v)&&(v.includes('.')||v.startsWith('localhost'))){
-    location.href=/^https?:\/\//i.test(v)?v:'https://'+v;
-  }else{
-    location.href='https://www.google.com/search?q='+encodeURIComponent(v);
+  const v = document.getElementById('q').value.trim();
+  if (!v) return;
+  if (!/\s/.test(v) && (v.includes('.') || v.startsWith('localhost'))) {
+    location.href = /^https?:\/\//i.test(v) ? v : 'https://' + v;
+  } else {
+    location.href = (SEARCH_URLS[searchEngine] || SEARCH_URLS.google) + encodeURIComponent(v);
   }
 };
 </script>

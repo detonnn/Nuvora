@@ -137,6 +137,7 @@ dependencies = [
  "adblock",
  "reqwest",
  "rusqlite",
+ "serde",
  "serde_json",
  "tao",
  "tokio",
