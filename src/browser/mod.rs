@@ -19,11 +19,11 @@ use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     platform::windows::WindowBuilderExtWindows,
-    window::{Fullscreen, Icon, Window, WindowBuilder},
+    window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
 };
 use wry::{dpi, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
-const TAB_ROW_H: f64 = 36.0;
+const TAB_ROW_H: f64 = 38.0;
 const NAV_BAR_H: f64 = 40.0;
 const BM_BAR_H: f64 = 28.0;
 const VTABS_W: f64 = 205.0;
@@ -38,6 +38,7 @@ pub enum UserEvent {
     Loading(u32, bool, String),
     Navigate(u32, String),
     SettingsChanged,
+    Exit,
 }
 
 struct Browser {
@@ -52,6 +53,7 @@ struct Browser {
     last_layout: Cell<(u32, u32, u32, u32)>,
     proxy: EventLoopProxy<UserEvent>,
     tabs: Vec<Tab>,
+    closed_tabs: Vec<String>,
     active: usize,
     next_id: u32,
     storage: Arc<Mutex<Storage>>,
@@ -79,9 +81,29 @@ if(!raw)return;
 try{{delete window.ipc;}}catch(_){{}}
 const send=m=>raw(TOK+m);
 window.addEventListener('mousedown',()=>send('menu:close'),true);
+window.addEventListener('mouseup',e=>{{
+  if(e.button===3){{e.preventDefault();send('back');}}
+  else if(e.button===4){{e.preventDefault();send('fwd');}}
+}},true);
+let wAcc=0,wTs=0;
+window.addEventListener('wheel',e=>{{
+  if(!e.ctrlKey)return;
+  e.preventDefault();
+  e.stopPropagation();
+  const now=performance.now();
+  if(now-wTs>250)wAcc=0;
+  wTs=now;
+  wAcc+=e.deltaY;
+  if(Math.abs(wAcc)>=35){{
+    send(wAcc<0?'zoom:in':'zoom:out');
+    wAcc=0;
+  }}
+}},{{passive:false,capture:true}});
 window.addEventListener('keydown',e=>{{
   const k=(e.key||'').toLowerCase();
+  const c=e.code||'';
   if(e.key==='F5'){{e.preventDefault();send('reload');return;}}
+  if(e.key==='F6'){{e.preventDefault();send('focus_url');return;}}
   if(e.key==='F11'){{e.preventDefault();send('fullscreen');return;}}
   if(e.altKey&&!e.ctrlKey&&!e.metaKey){{
     if(k==='d'){{e.preventDefault();send('focus_url');}}
@@ -90,21 +112,31 @@ window.addEventListener('keydown',e=>{{
     return;
   }}
   if(!e.ctrlKey||e.altKey)return;
-  if(e.key==='Tab'){{e.preventDefault();send(e.shiftKey?'tab:prev':'tab:next');return;}}
+  if(e.key==='Tab'||e.key==='PageDown'||e.key==='PageUp'){{
+    e.preventDefault();
+    send((e.shiftKey||e.key==='PageUp')?'tab:prev':'tab:next');
+    return;
+  }}
   let cmd=null;
-  if(k==='t')cmd='new';
+  if(e.key==='F4')cmd='key_close';
+  else if(e.key==='Delete'&&e.shiftKey)cmd='clear:data';
+  else if(k==='t'&&e.shiftKey)cmd='reopen';
+  else if(k==='t')cmd='new';
   else if(k==='n'&&e.shiftKey)cmd='newp';
   else if(k==='n')cmd='newwin';
   else if(k==='w')cmd='key_close';
   else if(k==='l')cmd='focus_url';
   else if(k==='r')cmd='reload';
   else if(k==='h')cmd='open:history';
+  else if(k==='j')cmd='downloads';
+  else if(k==='p')cmd='print';
+  else if(k==='b'&&e.shiftKey)cmd='bmbar:toggle';
   else if(k==='b'||(k==='o'&&e.shiftKey))cmd='open:bookmarks';
   else if(k==='d')cmd='bookmark:toggle';
   else if(k===',')cmd='open:settings';
-  else if(k==='='||k==='+')cmd='zoom:in';
-  else if(k==='-')cmd='zoom:out';
-  else if(k==='0')cmd='zoom:reset';
+  else if(k==='='||k==='+'||c==='Equal'||c==='NumpadAdd')cmd='zoom:in';
+  else if(k==='-'||k==='_'||c==='Minus'||c==='NumpadSubtract')cmd='zoom:out';
+  else if(k==='0'||c==='Digit0'||c==='Numpad0')cmd='zoom:reset';
   else if(k>='1'&&k<='9')cmd='tab:idx:'+k;
   if(cmd){{e.preventDefault();e.stopPropagation();send(cmd);}}
 }},true);
@@ -228,6 +260,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = WindowBuilder::new()
         .with_title("Nuvora")
         .with_window_icon(app_icon)
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .with_min_inner_size(LogicalSize::new(520.0, 360.0))
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .build(&event_loop)?;
 
@@ -286,6 +321,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         last_layout: Cell::new((0, 0, 0, 0)),
         proxy,
         tabs: Vec::new(),
+        closed_tabs: Vec::new(),
         active: 0,
         next_id: 1,
         storage,
@@ -326,6 +362,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 WindowEvent::Resized(_) => {
                     b.hide_menu();
                     b.layout();
+                    b.sync_ui();
                 }
                 WindowEvent::Moved(_) => b.hide_menu(),
                 _ => {}
@@ -335,6 +372,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if b.menu_opened_at.elapsed() >= Duration::from_millis(280) {
                     b.hide_menu();
                 }
+            }
+            Event::UserEvent(UserEvent::Exit) => {
+                b.hide_menu();
+                b.on_exit();
+                *cf = ControlFlow::Exit;
             }
             Event::UserEvent(e) => b.handle(e),
             _ => {}
@@ -543,6 +585,9 @@ impl Browser {
 
     fn close_tab(&mut self, id: u32) {
         let Some(i) = self.index(id) else { return };
+        if !self.tabs[i].private && !omnibox::is_newtab(&self.tabs[i].url) {
+            self.closed_tabs.push(self.tabs[i].url.clone());
+        }
         if self.tabs.len() == 1 {
             // Buat tab baru dulu agar layar tidak pernah kosong/blink putih, baru hapus tab lama
             let _ = self.new_tab(HOME, false);
@@ -587,6 +632,11 @@ impl Browser {
         // 1) Tampilkan tab aktif dulu supaya tidak ada frame kosong
         if let Some(active_tab) = self.tabs.get(self.active) {
             let _ = active_tab.webview.set_visible(true);
+            if omnibox::is_newtab(&active_tab.url) {
+                self.focus_omnibox();
+            } else {
+                let _ = active_tab.webview.focus();
+            }
         }
         // 2) Baru sembunyikan tab lain
         for (i, t) in self.tabs.iter().enumerate() {
@@ -647,6 +697,7 @@ impl Browser {
             "bookmarks": bookmarks,
             "show_bookmarks_bar": self.show_bookmarks_bar(),
             "menu_open": self.menu_open,
+            "maximized": self.window.is_maximized(),
             "settings": self.settings,
         });
         let js = format!("window.render&&window.render({state})");
@@ -695,6 +746,7 @@ impl Browser {
                     let _ = self.tabs[i].webview.load_url(&url);
                 }
             }
+            UserEvent::Exit => {}
         }
     }
 
@@ -718,6 +770,37 @@ impl Browser {
         let id: u32 = arg.parse().unwrap_or(0);
         match cmd {
             "ready" => self.sync_ui(),
+            "win" => match arg {
+                "min" => {
+                    self.hide_menu();
+                    self.window.set_minimized(true);
+                }
+                "max" => {
+                    self.hide_menu();
+                    self.window.set_maximized(!self.window.is_maximized());
+                    self.sync_ui();
+                }
+                "close" => {
+                    let _ = self.proxy.send_event(UserEvent::Exit);
+                }
+                "drag" => {
+                    self.hide_menu();
+                    let _ = self.window.drag_window();
+                }
+                "resize_n" => {
+                    self.hide_menu();
+                    let _ = self.window.drag_resize_window(ResizeDirection::North);
+                }
+                "resize_nw" => {
+                    self.hide_menu();
+                    let _ = self.window.drag_resize_window(ResizeDirection::NorthWest);
+                }
+                "resize_ne" => {
+                    self.hide_menu();
+                    let _ = self.window.drag_resize_window(ResizeDirection::NorthEast);
+                }
+                _ => {}
+            },
             "focus_url" => self.focus_omnibox(),
             "key_close" => {
                 if let Some(t) = self.tabs.get(self.active) {
@@ -786,13 +869,34 @@ impl Browser {
                 self.sync_ui();
             }
             "zoom" => {
+                const STEPS: &[u32] = &[25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
                 let cur = self.tabs.get(self.active).map_or(100, |t| t.zoom);
                 match arg {
-                    "in" => self.set_zoom(cur + 10),
-                    "out" => self.set_zoom(cur.saturating_sub(10)),
+                    "in" => {
+                        let next = STEPS.iter().copied().find(|&s| s > cur).unwrap_or(300);
+                        self.set_zoom(next);
+                    }
+                    "out" => {
+                        let next = STEPS.iter().rev().copied().find(|&s| s < cur).unwrap_or(25);
+                        self.set_zoom(next);
+                    }
                     "reset" => self.set_zoom(100),
                     _ => {}
                 }
+            }
+            "reopen" => {
+                if let Some(last_url) = self.closed_tabs.pop() {
+                    let _ = self.new_tab(&last_url, false);
+                }
+            }
+            "bmbar" if arg == "toggle" => {
+                self.settings.bookmarks_bar = if self.show_bookmarks_bar() { "never".into() } else { "always".into() };
+                if let Ok(g) = self.storage.lock() {
+                    let _ = g.save_settings(&self.settings);
+                }
+                self.last_layout.set((0, 0, 0, 0));
+                self.layout();
+                self.sync_ui();
             }
             "fullscreen" => {
                 let next = if self.window.fullscreen().is_some() {
