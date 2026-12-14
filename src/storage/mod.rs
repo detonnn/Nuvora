@@ -240,3 +240,49 @@ impl Storage {
         let _ = self.conn.execute("DELETE FROM bookmarks WHERE id=?1", params![id]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_settings_bookmarks_history_and_session_across_reopen() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nuvora_storage_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("nuvora.db");
+
+        {
+            let store = Storage::open(&db_path).unwrap();
+            let mut cfg = store.load_settings();
+            cfg.profile_name = "Explorer".to_string();
+            cfg.search_engine = "duckduckgo".to_string();
+            cfg.trackers_blocked = 42;
+            store.save_settings(&cfg).unwrap();
+
+            assert!(store.toggle_bookmark("https://rust-lang.org/", "Rust"));
+            store.add_history("https://rust-lang.org/learn", "Learn Rust").unwrap();
+            store.save_session(&["https://rust-lang.org/".to_string()]);
+        }
+
+        {
+            let reopened = Storage::open(&db_path).unwrap();
+            let cfg = reopened.load_settings();
+            assert_eq!(cfg.profile_name, "Explorer");
+            assert_eq!(cfg.search_engine, "duckduckgo");
+            assert_eq!(cfg.trackers_blocked, 42);
+            assert!(reopened.is_bookmarked("https://rust-lang.org/"));
+            assert_eq!(reopened.list_bookmarks().len(), 1);
+            assert_eq!(reopened.list_history(10).len(), 1);
+            assert_eq!(reopened.load_session(), vec!["https://rust-lang.org/".to_string()]);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

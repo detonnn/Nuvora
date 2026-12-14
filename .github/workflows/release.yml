@@ -1,0 +1,200 @@
+name: Release Nuvora (Windows x64)
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows-x64:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and synchronize release version from tag
+        id: version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".Trim()
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw "Invalid semantic version tag '$tag'. Expected format like v1.0.0"
+          }
+          $semver = $Matches[1]
+          $isPrerelease = if ($semver.Contains("-")) { "true" } else { "false" }
+
+          # Synchronize Cargo.toml package version with the pushed release tag if needed
+          $cargoPath = "Cargo.toml"
+          $cargoRaw = Get-Content -LiteralPath $cargoPath -Raw
+          $cargoUpdated = [regex]::Replace(
+            $cargoRaw,
+            '(?m)^(version\s*=\s*")[^"]+(")',
+            "`${1}$semver`${2}",
+            1
+          )
+          if ($cargoUpdated -ne $cargoRaw) {
+            Write-Host "Synchronizing Cargo.toml version to $semver (from tag $tag)"
+            Set-Content -LiteralPath $cargoPath -Value $cargoUpdated -NoNewline
+          }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "semver=$semver" >> $env:GITHUB_OUTPUT
+          "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Windows build dependencies (Inno Setup 6 & Windows SDK)
+        shell: pwsh
+        run: |
+          $isccCandidates = @(
+            (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "C:\ProgramData\chocolatey\bin\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+
+          if (-not $isccCandidates) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup 6." }
+          } else {
+            Write-Host "Found Inno Setup Compiler at: $($isccCandidates[0])"
+          }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Run TypeScript type checking
+        working-directory: frontend
+        run: npx tsc -b --pretty false
+
+      - name: Build React frontend (Vite production mode)
+        working-directory: frontend
+        run: npm run build
+
+      - name: Run Rust unit tests
+        env:
+          NUVORA_SKIP_FRONTEND_BUILD: "1"
+        run: cargo test --verbose
+
+      - name: Build Nuvora Windows x64 release executable
+        env:
+          NUVORA_SKIP_FRONTEND_BUILD: "1"
+          NUVORA_RELEASE_VERSION: ${{ steps.version.outputs.semver }}
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin Nuvora
+
+      - name: Stage release binary for packaging
+        shell: pwsh
+        run: |
+          $targetBin = "target\x86_64-pc-windows-msvc\release\Nuvora.exe"
+          $defaultBinDir = "target\release"
+          New-Item -ItemType Directory -Path $defaultBinDir -Force | Out-Null
+          Copy-Item -LiteralPath $targetBin -Destination (Join-Path $defaultBinDir "Nuvora.exe") -Force
+
+      - name: Generate Windows Installer, Portable ZIP, and SHA-256 checksums
+        shell: pwsh
+        run: |
+          .\scripts\package-windows.ps1 -ReleaseTag "${{ steps.version.outputs.tag }}" -SkipBuild
+
+      - name: Verify packaged artifacts and checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $ver = "${{ steps.version.outputs.semver }}"
+          $relDir = "dist\release"
+
+          $installer = Join-Path $relDir "Nuvora-Setup-x64-$tag.exe"
+          $portable  = Join-Path $relDir "Nuvora-Portable-x64-$tag.zip"
+          $sumsFile  = Join-Path $relDir "SHA256SUMS.txt"
+
+          foreach ($f in @($installer, $portable, $sumsFile)) {
+            if (-not (Test-Path -LiteralPath $f)) {
+              throw "Missing expected release artifact: $f"
+            }
+            if ((Get-Item -LiteralPath $f).Length -le 0) {
+              throw "Empty release artifact: $f"
+            }
+          }
+
+          $binVer = (& .\target\release\Nuvora.exe --version).Trim()
+          Write-Host "Verified binary version output: $binVer"
+          if ($binVer -ne "Nuvora $ver") {
+            throw "Unexpected binary version '$binVer' (expected 'Nuvora $ver')"
+          }
+
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content -LiteralPath $sumsFile
+
+      - name: Publish GitHub Release and upload assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $relDir = "dist\release"
+
+          $installer = Join-Path $relDir "Nuvora-Setup-x64-$tag.exe"
+          $portable  = Join-Path $relDir "Nuvora-Portable-x64-$tag.zip"
+          $sumsFile  = Join-Path $relDir "SHA256SUMS.txt"
+          $sumsText  = (Get-Content -LiteralPath $sumsFile -Raw).Trim()
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $notes = @(
+            "**Nuvora $tag** — *Explore Beyond.*"
+            ""
+            "### Downloads (Windows 10 / 11 x64)"
+            "- **Windows Installer:** ``Nuvora-Setup-x64-$tag.exe`` (Recommended — creates Start Menu shortcuts, optional Desktop shortcut, uninstaller, and automatically checks for Microsoft Edge WebView2 Runtime)"
+            "- **Portable Archive:** ``Nuvora-Portable-x64-$tag.zip`` (Extract to any directory and run ``Nuvora.exe``)"
+            "- **Checksums:** ``SHA256SUMS.txt``"
+            ""
+            "### SHA-256 Checksums"
+            '```text'
+            $sumsText
+            '```'
+          ) -join "`n"
+          Set-Content -LiteralPath $notesPath -Value $notes -Encoding UTF8
+
+          $ghArgs = @(
+            "release", "create", $tag,
+            $installer,
+            $portable,
+            $sumsFile,
+            "--title", "Nuvora $tag",
+            "--notes-file", $notesPath,
+            "--generate-notes"
+          )
+          if ("${{ steps.version.outputs.prerelease }}" -eq "true") {
+            $ghArgs += "--prerelease"
+          }
+
+          $existing = & gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; uploading/overwriting assets..."
+            & gh release upload $tag $installer $portable $sumsFile --clobber
+          } else {
+            & gh @ghArgs
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release." }

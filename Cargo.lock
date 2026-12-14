@@ -131,23 +131,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "brows"
-version = "0.1.0"
-dependencies = [
- "adblock",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tao",
- "tokio",
- "url",
- "webview2-com",
- "windows",
- "wry",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1615,6 +1598,23 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "nuvora"
+version = "1.0.0"
+dependencies = [
+ "adblock",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tao",
+ "tokio",
+ "url",
+ "webview2-com",
+ "windows",
+ "wry",
 ]
 
 [[package]]

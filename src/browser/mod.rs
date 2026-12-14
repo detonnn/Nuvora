@@ -53,6 +53,13 @@ pub enum UserEvent {
     Exit,
 }
 
+struct SmokeState {
+    data_dir: std::path::PathBuf,
+    ui_ready: bool,
+    tab_loaded: bool,
+    completed: bool,
+}
+
 struct Browser {
     window: Window,
     chrome: WebView,
@@ -73,6 +80,7 @@ struct Browser {
     unsaved_blocks: u64,
     storage: Arc<Mutex<Storage>>,
     settings: AppSettings,
+    smoke: Option<SmokeState>,
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -206,13 +214,44 @@ fn build_protocol_response(
     }
 }
 
+fn resolve_data_dir() -> std::path::PathBuf {
+    if let Some(custom) = std::env::var_os("NUVORA_DATA_DIR") {
+        let p = std::path::PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = std::path::PathBuf::from(local);
+        if !p.as_os_str().is_empty() {
+            return p.join("Nuvora");
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let p = std::path::PathBuf::from(appdata);
+        if !p.as_os_str().is_empty() {
+            return p.join("Nuvora");
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("NuvoraData")))
+        .unwrap_or_else(|| std::path::PathBuf::from("NuvoraData"))
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let data = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default()
-        .join("Nuvora");
+    let data = resolve_data_dir();
     std::fs::create_dir_all(&data)?;
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", data.join("webview"));
+
+    let smoke_enabled = std::env::var("NUVORA_SMOKE_TEST").as_deref() == Ok("1");
+    if smoke_enabled {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+            eprintln!("smoke test timed out waiting for WebView2 + React readiness");
+            std::process::exit(2);
+        });
+    }
 
     let raw_storage = Storage::open(&data.join("nuvora.db")).or_else(|_| Storage::in_memory())?;
     let initial_settings = raw_storage.load_settings();
@@ -308,6 +347,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         unsaved_blocks: 0,
         storage,
         settings: initial_settings,
+        smoke: smoke_enabled.then(|| SmokeState {
+            data_dir: data.clone(),
+            ui_ready: false,
+            tab_loaded: false,
+            completed: false,
+        }),
     };
 
     let startup_urls: Vec<String> = match b.settings.startup_mode.as_str() {
@@ -366,6 +411,61 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl Browser {
+    fn maybe_complete_smoke(&mut self) {
+        let Some(s) = &mut self.smoke else {
+            return;
+        };
+        if s.completed || !s.ui_ready || !s.tab_loaded {
+            return;
+        }
+        s.completed = true;
+        let data_dir = s.data_dir.clone();
+
+        if std::env::var("NUVORA_SMOKE_MUTATE").as_deref() == Ok("1") {
+            self.settings.profile_name = "Nuvora Verified".to_string();
+            if let Ok(g) = self.storage.lock() {
+                let _ = g.save_settings(&self.settings);
+                if !g.is_bookmarked("https://github.com/detonnn/Nuvora") {
+                    g.toggle_bookmark("https://github.com/detonnn/Nuvora", "Nuvora GitHub");
+                }
+                let _ = g.add_history("https://github.com/detonnn/Nuvora", "Nuvora GitHub");
+            }
+        }
+
+        let (bookmarks_count, history_count, profile_name) = self
+            .storage
+            .lock()
+            .map(|g| {
+                (
+                    g.list_bookmarks().len(),
+                    g.list_history(50).len(),
+                    g.load_settings().profile_name,
+                )
+            })
+            .unwrap_or((0, 0, String::new()));
+
+        let active_url = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let wv_ver = wry::webview_version().unwrap_or_default();
+
+        let report = json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "webview2_version": wv_ver,
+            "ui_ready": true,
+            "tab_loaded": true,
+            "active_url": active_url,
+            "profile_name": profile_name,
+            "bookmarks_count": bookmarks_count,
+            "history_count": history_count,
+        });
+        let _ = std::fs::write(data_dir.join("smoke_ok.json"), report.to_string());
+        let _ = self.proxy.send_event(UserEvent::Exit);
+    }
+
     fn flush_blocked_counter(&mut self) {
         if self.unsaved_blocks == 0 {
             return;
@@ -854,6 +954,12 @@ impl Browser {
                     self.layout();
                 }
                 self.sync_ui();
+                if !started {
+                    if let Some(s) = &mut self.smoke {
+                        s.tab_loaded = true;
+                    }
+                    self.maybe_complete_smoke();
+                }
             }
             UserEvent::Navigate(id, url) => {
                 if let Some(i) = self.index(id) {
@@ -881,7 +987,13 @@ impl Browser {
 
     fn dispatch_command(&mut self, cmd: UiCommand) {
         match cmd {
-            UiCommand::Ready => self.sync_ui(),
+            UiCommand::Ready => {
+                self.sync_ui();
+                if let Some(s) = &mut self.smoke {
+                    s.ui_ready = true;
+                }
+                self.maybe_complete_smoke();
+            }
             UiCommand::FocusOmnibox => self.focus_omnibox(),
             UiCommand::Window { action } => match action.as_str() {
                 "min" => {

@@ -32,6 +32,44 @@ Designed around performance, simplicity, and user experience, Nuvora aims to mak
 
 **Fast. Private. Seamless.**
 
+## Download Nuvora
+
+Prebuilt Windows 10 / 11 (64-bit / x64) releases are published on [**GitHub Releases**](https://github.com/detonnn/Nuvora/releases/latest).
+
+### Option 1: Windows Installer (Recommended)
+
+1. Download **`Nuvora-Setup-x64-v<version>.exe`** (or `Nuvora-Setup-x64.exe`) from [GitHub Releases](https://github.com/detonnn/Nuvora/releases/latest).
+2. Run the installer and follow the setup wizard:
+   - Installs Nuvora to `C:\Program Files\Nuvora` (or per-user AppData when run with `/CURRENTUSER`).
+   - Creates a **Start Menu** shortcut and an optional **Desktop** shortcut.
+   - Registers uninstaller support in Windows **Installed Apps / Programs & Features**.
+   - Automatically checks for the **Microsoft Edge WebView2 Runtime** and offers to download Microsoft's official Evergreen Bootstrapper if missing.
+   - Preserves your bookmarks, browsing history, settings, and profile data (`%LOCALAPPDATA%\Nuvora`) across upgrades and uninstallation.
+
+> **Note on Windows SmartScreen:** Release binaries are currently unsigned (no commercial Authenticode certificate is configured). If Windows SmartScreen displays an *"Windows protected your PC"* prompt, click **More info** → **Run anyway** after verifying the file's SHA-256 checksum against `SHA256SUMS.txt`.
+
+### Option 2: Portable ZIP
+
+1. Download **`Nuvora-Portable-x64-v<version>.zip`** (or `Nuvora-Portable-x64.zip`) from [GitHub Releases](https://github.com/detonnn/Nuvora/releases/latest).
+2. Extract the entire archive to a normal Windows folder (for example, `C:\Apps\Nuvora`).
+3. Double-click **`Nuvora.exe`** to launch Nuvora (or run `Check-WebView2.cmd` to verify WebView2 availability first).
+   - Persistent browser data is stored in `%LOCALAPPDATA%\Nuvora` by default (or a custom directory via the `NUVORA_DATA_DIR` environment variable).
+
+### Prerequisites (WebView2 Runtime)
+
+- **Operating System:** Windows 10 or Windows 11 (x64)
+- **Runtime:** [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+  - Pre-installed by default on Windows 11 and up-to-date Windows 10 systems.
+  - Both the installer and `Nuvora.exe` automatically check whether WebView2 Runtime is installed and guide you to Microsoft's official Evergreen distribution if needed.
+
+### Verifying Checksums
+
+Each release includes a `SHA256SUMS.txt` file. You can verify your download in PowerShell:
+
+```powershell
+Get-FileHash .\Nuvora-Setup-x64-v1.0.0.exe -Algorithm SHA256
+```
+
 ## Features
 
 ### Browsing Experience
@@ -126,3 +164,56 @@ Nuvora
 - React renders the browser interface.
 - Rust manages application logic and native window operations.
 - Typed IPC connects the frontend and backend.
+
+## Building for Developers
+
+### Build Prerequisites
+
+- **Rust** (stable toolchain, `x86_64-pc-windows-msvc`) — [rustup.rs](https://rustup.rs/)
+- **Visual Studio 2022 Build Tools** (Desktop development with C++ + Windows 10/11 SDK including `rc.exe`)
+- **Node.js** 20+ and **npm**
+- **Inno Setup 6** (required only for building `Nuvora-Setup-x64.exe`) — `winget install --id JRSoftware.InnoSetup`
+
+### Development & Testing
+
+```powershell
+# 1. Install frontend dependencies & run TypeScript + Vite production check
+cd frontend
+npm ci
+npx tsc -b
+npm run build
+cd ..
+
+# 2. Run Rust unit tests
+cargo test
+
+# 3. Run Nuvora in development mode
+cargo run
+```
+
+### Production Release Build & Packaging
+
+To build `target\release\Nuvora.exe` directly (`build.rs` automatically builds the React frontend and embeds the Windows icon and `VERSIONINFO` metadata):
+
+```powershell
+cargo build --release
+```
+
+To build the complete Windows distribution (`Nuvora.exe`, `Nuvora-Setup-x64.exe`, `Nuvora-Portable-x64.zip`, versioned release assets, and `SHA256SUMS.txt` in `dist\`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
+```
+
+### Publishing a GitHub Release
+
+Pushing a semantic version tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs TypeScript validation, Rust tests, release compilation, Inno Setup packaging, Portable ZIP creation, and SHA-256 checksum generation before publishing the GitHub Release:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+## License
+
+Released under the [MIT License](LICENSE).

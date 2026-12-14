@@ -1,8 +1,16 @@
 [package]
-name = "brows"
-version = "0.1.0"
+name = "nuvora"
+version = "1.0.0"
 edition = "2021"
-description = "Lightweight privacy-first browser (Rust + tao/wry + adblock-rust)"
+authors = ["Nuvora"]
+description = "Nuvora — Explore Beyond."
+repository = "https://github.com/detonnn/Nuvora"
+license = "MIT"
+default-run = "Nuvora"
+
+[[bin]]
+name = "Nuvora"
+path = "src/main.rs"
 
 [dependencies]
 tao = "0.34"
@@ -18,7 +26,7 @@ reqwest = { version = "0.12", features = ["json"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = "z"
