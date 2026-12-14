@@ -47,10 +47,12 @@ window.addEventListener('keydown',e=>{{
   if(e.key==='F5'){{e.preventDefault();send('reload');return;}}
   if(e.key==='F6'){{e.preventDefault();send('focus_url');return;}}
   if(e.key==='F11'){{e.preventDefault();send('fullscreen');return;}}
+  if(e.key==='F12'){{e.preventDefault();send('devtools');return;}}
   if(e.altKey&&!e.ctrlKey&&!e.metaKey){{
     if(k==='d'){{e.preventDefault();send('focus_url');}}
     else if(e.key==='ArrowLeft'){{e.preventDefault();send('back');}}
     else if(e.key==='ArrowRight'){{e.preventDefault();send('fwd');}}
+    else if(e.key==='Home'){{e.preventDefault();send('home');}}
     return;
   }}
   if(!e.ctrlKey||e.altKey)return;
@@ -62,6 +64,7 @@ window.addEventListener('keydown',e=>{{
   let cmd=null;
   if(e.key==='F4')cmd='key_close';
   else if(e.key==='Delete'&&e.shiftKey)cmd='clear:data';
+  else if((k==='i'||k==='j'||k==='c')&&e.shiftKey)cmd='devtools';
   else if(k==='t'&&e.shiftKey)cmd='reopen';
   else if(k==='t')cmd='new';
   else if(k==='n'&&e.shiftKey)cmd='newp';

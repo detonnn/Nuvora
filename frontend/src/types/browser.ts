@@ -107,6 +107,7 @@ export type UiCommand =
   | { type: 'ToggleBookmarksBar' }
   | { type: 'Zoom'; action: 'in' | 'out' | 'reset' }
   | { type: 'Fullscreen' }
+  | { type: 'DevTools' }
   | { type: 'NewWindow' }
   | { type: 'Downloads' }
   | { type: 'ClearData' }

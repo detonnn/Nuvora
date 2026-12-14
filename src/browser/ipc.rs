@@ -26,6 +26,7 @@ pub enum UiCommand {
     ToggleBookmarksBar,
     Zoom { action: String },
     Fullscreen,
+    DevTools,
     NewWindow,
     Downloads,
     ClearData,
@@ -63,6 +64,7 @@ pub fn parse_ipc_message(raw: &str) -> Option<UiCommand> {
         "downloads" => Some(UiCommand::Downloads),
         "print" => Some(UiCommand::Print),
         "fullscreen" => Some(UiCommand::Fullscreen),
+        "devtools" => Some(UiCommand::DevTools),
         "nav" => Some(UiCommand::Navigate { input: arg.to_string() }),
         "open" => Some(UiCommand::OpenInternal { page: arg.to_string() }),
         "zoom" => Some(UiCommand::Zoom { action: arg.to_string() }),
@@ -129,6 +131,8 @@ mod tests {
         assert_eq!(parse_ipc_message("new"), Some(UiCommand::NewTab { private: false }));
         assert_eq!(parse_ipc_message("tab:next"), Some(UiCommand::CycleTab { delta: 1 }));
         assert_eq!(parse_ipc_message("zoom:in"), Some(UiCommand::Zoom { action: "in".into() }));
+        assert_eq!(parse_ipc_message("fullscreen"), Some(UiCommand::Fullscreen));
+        assert_eq!(parse_ipc_message("devtools"), Some(UiCommand::DevTools));
         assert_eq!(parse_ipc_message("bookmark:del:42"), Some(UiCommand::DeleteBookmark { id: 42 }));
     }
 }

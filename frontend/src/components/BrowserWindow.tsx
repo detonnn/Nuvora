@@ -95,6 +95,11 @@ export const BrowserWindow: React.FC<BrowserWindowProps> = ({ verticalPaneOnly =
         sendCommand({ type: 'Fullscreen' });
         return;
       }
+      if (e.key === 'F12') {
+        e.preventDefault();
+        sendCommand({ type: 'DevTools' });
+        return;
+      }
       if (e.key === 'Escape' && document.activeElement?.tagName !== 'INPUT') {
         sendCommand({ type: 'Menu', action: 'close' });
         sendCommand({ type: 'Stop' });
@@ -132,7 +137,8 @@ export const BrowserWindow: React.FC<BrowserWindowProps> = ({ verticalPaneOnly =
       }
 
       let handled = true;
-      if (k === 't' && e.shiftKey) sendCommand({ type: 'ReopenClosed' });
+      if ((k === 'i' || k === 'j' || k === 'c') && e.shiftKey) sendCommand({ type: 'DevTools' });
+      else if (k === 't' && e.shiftKey) sendCommand({ type: 'ReopenClosed' });
       else if (k === 't') sendCommand({ type: 'NewTab', private: false });
       else if (k === 'n' && e.shiftKey) sendCommand({ type: 'NewTab', private: true });
       else if (k === 'n') sendCommand({ type: 'NewWindow' });

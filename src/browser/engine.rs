@@ -1,5 +1,7 @@
 //! Direct Chromium (WebView2 `ICoreWebView2`) engine integration:
 //! - Native Chromium Back / Forward / Reload / Stop + `CanGoBack`/`CanGoForward` state tracking
+//! - Native HTML5 Fullscreen (`ContainsFullScreenElementChanged`) & DevTools (`OpenDevToolsWindow`)
+//! - Native Win32 `AcceleratorKeyPressed` browser shortcuts across all UI & content WebViews
 //! - Real sub-resource & iframe (`subdocument`) network interception powered by `AdBlocker`
 //! - Domain-specific + live DOM generic cosmetic CSS injection
 use crate::adblock::AdBlocker;
@@ -11,11 +13,14 @@ use wry::WebView;
 
 #[cfg(target_os = "windows")]
 use webview2_com::{
-    take_pwstr, HistoryChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationStartingEventHandler, WebResourceRequestedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    HistoryChangedEventHandler, Microsoft::Web::WebView2::Win32::*, NavigationStartingEventHandler,
+    WebResourceRequestedEventHandler,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, HSTRING, PWSTR};
+#[cfg(target_os = "windows")]
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 #[cfg(target_os = "windows")]
 use wry::WebViewExtWindows;
 
@@ -39,6 +44,171 @@ fn map_resource_context(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str 
     }
 }
 
+/// Maps a Win32 Virtual-Key + modifier state to `Some(optional_ipc_command)`.
+///
+/// Returning `Some(Some(cmd))` marks the accelerator handled by Nuvora and dispatches `cmd`.
+/// Returning `Some(None)` marks the accelerator handled (e.g., suppressing key auto-repeat on a toggle)
+/// without dispatching a duplicate command.
+/// Returning `None` leaves `Handled = false` so Chromium / the web page processes the key natively.
+pub fn map_win32_shortcut(
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    repeat: bool,
+    is_ui_surface: bool,
+) -> Option<Option<&'static str>> {
+    let once = |cmd: &'static str| -> Option<Option<&'static str>> {
+        if repeat {
+            Some(None)
+        } else {
+            Some(Some(cmd))
+        }
+    };
+    let repeatable = |cmd: &'static str| -> Option<Option<&'static str>> { Some(Some(cmd)) };
+
+    // 1. Unmodified Function Keys
+    if !ctrl && !alt && !shift {
+        return match vk {
+            0x74 => once("reload"),     // F5
+            0x75 => once("focus_url"),  // F6
+            0x7A => once("fullscreen"), // F11
+            0x7B => once("devtools"),   // F12
+            _ => None,
+        };
+    }
+
+    // 2. Alt + Key navigation shortcuts (never AltGr = Ctrl+Alt)
+    if alt && !ctrl && !shift {
+        return match vk {
+            0x44 => once("focus_url"), // Alt+D
+            0x25 => once("back"),      // Alt+Left
+            0x27 => once("fwd"),       // Alt+Right
+            0x24 => once("home"),      // Alt+Home
+            _ => None,
+        };
+    }
+
+    // 3. Ctrl + Shift shortcuts
+    if ctrl && shift && !alt {
+        return match vk {
+            0x49 | 0x4A | 0x43 => once("devtools"),     // Ctrl+Shift+I / J / C
+            0x54 => once("reopen"),                     // Ctrl+Shift+T
+            0x4E => once("newp"),                       // Ctrl+Shift+N
+            0x42 => once("bmbar:toggle"),               // Ctrl+Shift+B
+            0x4F => once("open:bookmarks"),             // Ctrl+Shift+O
+            0x52 => once("reload"),                     // Ctrl+Shift+R
+            0x09 => repeatable("tab:prev"),             // Ctrl+Shift+Tab
+            0x2E => once("clear:data"),                 // Ctrl+Shift+Delete
+            0xBB | 0x6B => repeatable("zoom:in"),       // Ctrl+Shift+= (+)
+            0xBD | 0x6D => repeatable("zoom:out"),      // Ctrl+Shift+- (_)
+            _ => None,
+        };
+    }
+
+    // 4. Ctrl shortcuts (without Alt or Shift)
+    if ctrl && !shift && !alt {
+        return match vk {
+            0x54 => once("new"),                  // Ctrl+T
+            0x4E => once("newwin"),               // Ctrl+N
+            0x57 | 0x73 => once("key_close"),     // Ctrl+W / Ctrl+F4
+            0x09 | 0x22 => repeatable("tab:next"),// Ctrl+Tab / Ctrl+PageDown
+            0x21 => repeatable("tab:prev"),       // Ctrl+PageUp
+            0x4C => once("focus_url"),            // Ctrl+L
+            0x52 | 0x74 => once("reload"),        // Ctrl+R / Ctrl+F5
+            0x48 => once("open:history"),         // Ctrl+H
+            0x4A => once("downloads"),            // Ctrl+J
+            0x44 => once("bookmark:toggle"),      // Ctrl+D
+            0x42 => once("open:bookmarks"),       // Ctrl+B
+            0xBC => once("open:settings"),        // Ctrl+,
+            0x50 if is_ui_surface => once("print"), // Ctrl+P from top bar -> print active tab
+            0xBB | 0x6B => repeatable("zoom:in"), // Ctrl+= / Ctrl+NumpadAdd
+            0xBD | 0x6D => repeatable("zoom:out"),// Ctrl+- / Ctrl+NumpadSubtract
+            0x30 | 0x60 => once("zoom:reset"),    // Ctrl+0 / Ctrl+Numpad0
+            0x31 => once("tab:idx:1"),
+            0x32 => once("tab:idx:2"),
+            0x33 => once("tab:idx:3"),
+            0x34 => once("tab:idx:4"),
+            0x35 => once("tab:idx:5"),
+            0x36 => once("tab:idx:6"),
+            0x37 => once("tab:idx:7"),
+            0x38 => once("tab:idx:8"),
+            0x39 => once("tab:idx:9"),
+            _ => None,
+        };
+    }
+
+    None
+}
+
+/// Attach native Win32 `AcceleratorKeyPressed` shortcut handling to any WebView2 controller
+/// (both Nuvora UI surfaces and content tabs) so `F11`, `F12`, `Ctrl+T`, `Ctrl+W`, etc. work
+/// reliably regardless of which child WebView holds focus.
+#[cfg(target_os = "windows")]
+pub fn attach_accelerator_shortcuts(
+    webview: &WebView,
+    proxy: EventLoopProxy<UserEvent>,
+    is_ui_surface: bool,
+) {
+    let controller = webview.controller();
+    unsafe {
+        let mut accel_token = 0i64;
+        let _ = controller.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+                if args.KeyEventKind(&mut kind).is_err() {
+                    return Ok(());
+                }
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    return Ok(());
+                }
+
+                let mut vk = 0u32;
+                if args.VirtualKey(&mut vk).is_err() {
+                    return Ok(());
+                }
+                let mut lparam = 0i32;
+                let _ = args.KeyEventLParam(&mut lparam);
+                let repeat = (lparam & 0x4000_0000) != 0;
+
+                let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
+                let alt = (GetKeyState(0x12) as u16 & 0x8000) != 0;
+
+                // Allow Escape to close popup menu / exit F11 browser fullscreen when appropriate
+                // WITHOUT swallowing Escape from the page (so HTML5 video fullscreen & modals work natively).
+                if vk == 0x1B && !ctrl && !alt && !shift && !repeat {
+                    let _ = proxy.send_event(UserEvent::EscapeKey);
+                }
+
+                if let Some(maybe_cmd) =
+                    map_win32_shortcut(vk, ctrl, shift, alt, repeat, is_ui_surface)
+                {
+                    let _ = args.SetHandled(true);
+                    if let Some(cmd) = maybe_cmd {
+                        let _ = proxy.send_event(UserEvent::Ipc(cmd.to_string()));
+                    }
+                }
+                Ok(())
+            })),
+            &mut accel_token,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn attach_accelerator_shortcuts(
+    _webview: &WebView,
+    _proxy: EventLoopProxy<UserEvent>,
+    _is_ui_surface: bool,
+) {
+}
+
 /// Attach low-level Chromium `ICoreWebView2` hooks to a content tab WebView.
 /// Call this BEFORE triggering the initial external URL navigation so 100% of initial requests
 /// and sub-frames are intercepted.
@@ -50,10 +220,32 @@ pub fn attach_chromium_hooks(
     adblock_enabled: Arc<AtomicBool>,
     proxy: EventLoopProxy<UserEvent>,
 ) {
+    attach_accelerator_shortcuts(webview, proxy.clone(), false);
+
     let core = webview.webview();
     let env = webview.environment();
 
     unsafe {
+        // 0. Sync HTML5 DOM Fullscreen (`element.requestFullscreen()` / YouTube fullscreen button)
+        //    with Nuvora's native frameless window & chrome bar visibility.
+        let p_fs = proxy.clone();
+        let mut fs_token = 0i64;
+        let _ = core.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _| {
+                if let Some(wv) = wv {
+                    let mut contains = BOOL(0);
+                    if wv.ContainsFullScreenElement(&mut contains).is_ok() {
+                        let _ = p_fs.send_event(UserEvent::HtmlFullscreen {
+                            id: tab_id,
+                            fullscreen: contains.as_bool(),
+                        });
+                    }
+                }
+                Ok(())
+            })),
+            &mut fs_token,
+        );
+
         // 1. Track real Chromium Back/Forward history stack state
         let p_hist = proxy.clone();
         let mut hist_token = 0i64;
@@ -244,6 +436,21 @@ pub fn attach_chromium_hooks(
 ) {
 }
 
+pub fn open_devtools(webview: &WebView) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = webview.webview().OpenDevToolsWindow();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = webview;
+}
+
+pub fn exit_dom_fullscreen(webview: &WebView) {
+    let _ = webview.evaluate_script(
+        "if(document.fullscreenElement){try{document.exitFullscreen();}catch(_){}}",
+    );
+}
+
 pub fn go_back(webview: &WebView) {
     #[cfg(target_os = "windows")]
     unsafe {
@@ -326,4 +533,35 @@ pub fn set_tab_shields_enabled(webview: &WebView, enabled: bool) {
     let _ = webview.evaluate_script(&format!(
         "window.__nvSetShields&&window.__nvSetShields({lit});"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_function_and_devtools_shortcuts_with_repeat_guard() {
+        assert_eq!(map_win32_shortcut(0x7A, false, false, false, false, false), Some(Some("fullscreen")));
+        assert_eq!(map_win32_shortcut(0x7A, false, false, false, true, false), Some(None));
+        assert_eq!(map_win32_shortcut(0x7B, false, false, false, false, false), Some(Some("devtools")));
+        assert_eq!(map_win32_shortcut(0x49, true, true, false, false, false), Some(Some("devtools")));
+        assert_eq!(map_win32_shortcut(0x74, false, false, false, false, false), Some(Some("reload")));
+        assert_eq!(map_win32_shortcut(0x75, false, false, false, false, false), Some(Some("focus_url")));
+    }
+
+    #[test]
+    fn maps_tab_and_navigation_accelerators_without_blocking_editing_or_find() {
+        assert_eq!(map_win32_shortcut(0x54, true, false, false, false, false), Some(Some("new")));
+        assert_eq!(map_win32_shortcut(0x54, true, true, false, false, false), Some(Some("reopen")));
+        assert_eq!(map_win32_shortcut(0x57, true, false, false, false, false), Some(Some("key_close")));
+        assert_eq!(map_win32_shortcut(0x09, true, false, false, true, false), Some(Some("tab:next")));
+        assert_eq!(map_win32_shortcut(0x09, true, true, false, true, false), Some(Some("tab:prev")));
+        assert_eq!(map_win32_shortcut(0x25, false, false, true, false, false), Some(Some("back")));
+        assert_eq!(map_win32_shortcut(0xBB, true, false, false, true, false), Some(Some("zoom:in")));
+        // Must leave Ctrl+C, Ctrl+V, Ctrl+F, and AltGr (Ctrl+Alt) unhandled for native Chromium behavior
+        assert_eq!(map_win32_shortcut(0x43, true, false, false, false, false), None);
+        assert_eq!(map_win32_shortcut(0x56, true, false, false, false, false), None);
+        assert_eq!(map_win32_shortcut(0x46, true, false, false, false, false), None);
+        assert_eq!(map_win32_shortcut(0x44, true, false, true, false, false), None);
+    }
 }

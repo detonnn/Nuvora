@@ -24,8 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tabs::Tab;
 use tao::{
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
-    event::{Event, WindowEvent},
+    event::{ElementState, Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    keyboard::KeyCode,
     platform::windows::WindowBuilderExtWindows,
     window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
 };
@@ -45,6 +46,8 @@ pub enum UserEvent {
     Title(u32, String),
     Loading(u32, bool, String),
     HistoryState { id: u32, can_go_back: bool, can_go_forward: bool },
+    HtmlFullscreen { id: u32, fullscreen: bool },
+    EscapeKey,
     Navigate(u32, String),
     OpenPopupTab { opener_id: u32, url: String, private: bool },
     CosmeticDomScan { id: u32, url: String, classes: Vec<String>, ids: Vec<String> },
@@ -80,6 +83,8 @@ struct Browser {
     unsaved_blocks: u64,
     storage: Arc<Mutex<Storage>>,
     settings: AppSettings,
+    f11_fullscreen: bool,
+    html_fullscreen_tab: Option<u32>,
     smoke: Option<SmokeState>,
 }
 
@@ -327,6 +332,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(&menu_win)?;
 
+    engine::attach_accelerator_shortcuts(&chrome, proxy.clone(), true);
+    engine::attach_accelerator_shortcuts(&vtabs, proxy.clone(), true);
+    engine::attach_accelerator_shortcuts(&menu_wv, proxy.clone(), true);
+
     let mut b = Browser {
         window,
         chrome,
@@ -347,6 +356,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         unsaved_blocks: 0,
         storage,
         settings: initial_settings,
+        f11_fullscreen: false,
+        html_fullscreen_tab: None,
         smoke: smoke_enabled.then(|| SmokeState {
             data_dir: data.clone(),
             ui_ready: false,
@@ -392,6 +403,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     b.sync_ui();
                 }
                 WindowEvent::Moved(_) => b.hide_menu(),
+                WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                    if event.state == ElementState::Pressed && !event.repeat =>
+                {
+                    match event.physical_key {
+                        KeyCode::F11 => b.dispatch_command(UiCommand::Fullscreen),
+                        KeyCode::F12 => b.dispatch_command(UiCommand::DevTools),
+                        KeyCode::F5 => b.dispatch_command(UiCommand::Reload),
+                        KeyCode::F6 => b.dispatch_command(UiCommand::FocusOmnibox),
+                        KeyCode::Escape => b.handle(UserEvent::EscapeKey),
+                        _ => {}
+                    }
+                }
                 _ => {}
             },
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } if window_id == menu_id => {
@@ -504,14 +527,59 @@ impl Browser {
         }
     }
 
+    fn is_fullscreen(&self) -> bool {
+        self.f11_fullscreen || self.html_fullscreen_tab.is_some()
+    }
+
+    fn sync_fullscreen_layout(&mut self) {
+        let want_fs = self.is_fullscreen();
+        if want_fs && self.window.fullscreen().is_none() {
+            self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else if !want_fs && self.window.fullscreen().is_some() {
+            self.window.set_fullscreen(None);
+        }
+        self.last_layout.set((0, 0, 0, 0));
+        self.layout();
+        self.sync_ui();
+    }
+
+    fn exit_html_fullscreen_if_needed(&mut self) {
+        if let Some(fs_id) = self.html_fullscreen_tab.take() {
+            if let Some(i) = self.index(fs_id) {
+                engine::exit_dom_fullscreen(&self.tabs[i].webview);
+            }
+            self.sync_fullscreen_layout();
+        }
+    }
+
+    fn exit_all_fullscreen(&mut self) {
+        if !self.is_fullscreen() && self.window.fullscreen().is_none() {
+            return;
+        }
+        if let Some(fs_id) = self.html_fullscreen_tab.take() {
+            if let Some(i) = self.index(fs_id) {
+                engine::exit_dom_fullscreen(&self.tabs[i].webview);
+            }
+        }
+        self.f11_fullscreen = false;
+        self.sync_fullscreen_layout();
+    }
+
     fn top_height(&self) -> f64 {
+        if self.is_fullscreen() {
+            return 0.0;
+        }
         let tabs_h = if self.settings.vertical_tabs { 0.0 } else { TAB_ROW_H };
         let bm_h = if self.show_bookmarks_bar() { BM_BAR_H } else { 0.0 };
         tabs_h + NAV_BAR_H + bm_h
     }
 
     fn side_width(&self) -> f64 {
-        if self.settings.vertical_tabs { VTABS_W } else { 0.0 }
+        if self.is_fullscreen() || !self.settings.vertical_tabs {
+            0.0
+        } else {
+            VTABS_W
+        }
     }
 
     fn content_rect(&self) -> Rect {
@@ -523,17 +591,22 @@ impl Browser {
 
     fn layout(&self) {
         let (w, h) = logical_size(&self.window);
+        let fs = self.is_fullscreen();
         let top = self.top_height();
         let side = self.side_width();
-        let key = (w as u32, h as u32, top as u32, side as u32);
+        let key = (w as u32, h as u32, top as u32, side as u32 + if fs { 10_000 } else { 0 });
         if self.last_layout.get() == key {
             return;
         }
         self.last_layout.set(key);
 
-        let _ = self.chrome.set_bounds(rect(0.0, 0.0, w, top));
-        let _ = self.vtabs.set_visible(self.settings.vertical_tabs);
-        if self.settings.vertical_tabs {
+        let _ = self.chrome.set_visible(!fs);
+        if !fs {
+            let _ = self.chrome.set_bounds(rect(0.0, 0.0, w, top));
+        }
+        let show_vtabs = !fs && self.settings.vertical_tabs;
+        let _ = self.vtabs.set_visible(show_vtabs);
+        if show_vtabs {
             let _ = self.vtabs.set_bounds(rect(0.0, top, side, h - top));
         }
         let r = self.content_rect();
@@ -632,7 +705,7 @@ impl Browser {
             })
             .with_bounds(self.content_rect())
             .with_incognito(private)
-            .with_devtools(cfg!(debug_assertions))
+            .with_devtools(true)
             .with_document_title_changed_handler(move |t| {
                 let _ = p1.send_event(UserEvent::Title(id, t));
             })
@@ -725,6 +798,10 @@ impl Browser {
     }
 
     fn close_tab(&mut self, id: u32) {
+        if self.html_fullscreen_tab == Some(id) {
+            self.html_fullscreen_tab = None;
+            self.sync_fullscreen_layout();
+        }
         let Some(i) = self.index(id) else { return };
         if !self.tabs[i].private && !omnibox::is_newtab(&self.tabs[i].url) {
             self.closed_tabs.push(self.tabs[i].url.clone());
@@ -760,6 +837,7 @@ impl Browser {
     fn switch_to(&mut self, id: u32) {
         if let Some(i) = self.index(id) {
             if i != self.active {
+                self.exit_html_fullscreen_if_needed();
                 self.active = i;
                 self.show_active();
             }
@@ -909,6 +987,27 @@ impl Browser {
                     }
                 }
             }
+            UserEvent::HtmlFullscreen { id, fullscreen } => {
+                if fullscreen {
+                    if self.tabs.get(self.active).map(|t| t.id) == Some(id) {
+                        self.hide_menu();
+                        self.html_fullscreen_tab = Some(id);
+                        self.sync_fullscreen_layout();
+                        if let Some(t) = self.tabs.get(self.active) {
+                            let _ = t.webview.focus();
+                        }
+                    }
+                } else if self.html_fullscreen_tab == Some(id) {
+                    self.html_fullscreen_tab = None;
+                    self.sync_fullscreen_layout();
+                    if let Some(t) = self.tabs.get(self.active) {
+                        let _ = t.webview.focus();
+                    }
+                }
+            }
+            UserEvent::EscapeKey => {
+                self.hide_menu();
+            }
             UserEvent::SettingsChanged => {
                 self.flush_blocked_counter();
                 if let Ok(g) = self.storage.lock() {
@@ -994,7 +1093,10 @@ impl Browser {
                 }
                 self.maybe_complete_smoke();
             }
-            UiCommand::FocusOmnibox => self.focus_omnibox(),
+            UiCommand::FocusOmnibox => {
+                self.exit_all_fullscreen();
+                self.focus_omnibox();
+            }
             UiCommand::Window { action } => match action.as_str() {
                 "min" => {
                     self.hide_menu();
@@ -1067,6 +1169,7 @@ impl Browser {
                 self.sync_ui();
             }
             UiCommand::NewTab { private } => {
+                self.exit_all_fullscreen();
                 let _ = self.new_tab(HOME, private);
             }
             UiCommand::PreCloseTab { id } => self.preclose_tab(id),
@@ -1086,6 +1189,7 @@ impl Browser {
                 if self.tabs.is_empty() {
                     return;
                 }
+                self.exit_html_fullscreen_if_needed();
                 let len = self.tabs.len();
                 self.active = if delta >= 0 {
                     (self.active + 1) % len
@@ -1100,6 +1204,7 @@ impl Browser {
                 if self.tabs.is_empty() || index == 0 {
                     return;
                 }
+                self.exit_html_fullscreen_if_needed();
                 let target = if index >= 9 {
                     self.tabs.len() - 1
                 } else {
@@ -1113,12 +1218,15 @@ impl Browser {
                     let _ = self.new_tab(&last_url, false);
                 }
             }
-            UiCommand::OpenInternal { page } => match page.as_str() {
-                "settings" => self.open_or_focus_internal(SETTINGS_URL),
-                "history" => self.open_or_focus_internal(HISTORY_URL),
-                "bookmarks" => self.open_or_focus_internal(BOOKMARKS_URL),
-                _ => {}
-            },
+            UiCommand::OpenInternal { page } => {
+                self.exit_all_fullscreen();
+                match page.as_str() {
+                    "settings" => self.open_or_focus_internal(SETTINGS_URL),
+                    "history" => self.open_or_focus_internal(HISTORY_URL),
+                    "bookmarks" => self.open_or_focus_internal(BOOKMARKS_URL),
+                    _ => {}
+                }
+            }
             UiCommand::ToggleBookmark => {
                 if let Some(t) = self.tabs.get(self.active) {
                     if !omnibox::is_internal(&t.url) {
@@ -1163,12 +1271,27 @@ impl Browser {
                 }
             }
             UiCommand::Fullscreen => {
-                let next = if self.window.fullscreen().is_some() {
-                    None
+                self.hide_menu();
+                if self.is_fullscreen() || self.window.fullscreen().is_some() {
+                    self.exit_all_fullscreen();
+                    if let Some(t) = self.tabs.get(self.active) {
+                        if !omnibox::is_newtab(&t.url) {
+                            let _ = t.webview.focus();
+                        }
+                    }
                 } else {
-                    Some(Fullscreen::Borderless(None))
-                };
-                self.window.set_fullscreen(next);
+                    self.f11_fullscreen = true;
+                    self.sync_fullscreen_layout();
+                    if let Some(t) = self.tabs.get(self.active) {
+                        let _ = t.webview.focus();
+                    }
+                }
+            }
+            UiCommand::DevTools => {
+                self.hide_menu();
+                if let Some(t) = self.tabs.get(self.active) {
+                    engine::open_devtools(&t.webview);
+                }
             }
             UiCommand::NewWindow => {
                 if let Ok(exe) = std::env::current_exe() {
