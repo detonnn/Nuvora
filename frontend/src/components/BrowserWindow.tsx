@@ -50,6 +50,9 @@ export const BrowserWindow: React.FC<BrowserWindowProps> = ({ verticalPaneOnly =
       if (!(ev.target instanceof Element && ev.target.closest('#menuBtn'))) {
         sendCommand({ type: 'Menu', action: 'close' });
       }
+      if (!(ev.target instanceof Element && ev.target.closest('[data-omnibox="1"]'))) {
+        sendCommand({ type: 'OmniboxClose' });
+      }
     };
     const onMouseUp = (ev: MouseEvent) => {
       if (ev.button === 3) {

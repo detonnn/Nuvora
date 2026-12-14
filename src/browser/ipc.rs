@@ -33,6 +33,11 @@ pub enum UiCommand {
     Print,
     Menu { action: String },
     Window { action: String },
+    OmniboxUpdate { query: String, x: i32, y: i32, width: i32 },
+    OmniboxClose,
+    OmniboxMove { delta: i32 },
+    OmniboxPick { index: usize },
+    OmniboxAccept { fallback: String },
 }
 
 pub fn parse_ipc_message(raw: &str) -> Option<UiCommand> {

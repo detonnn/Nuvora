@@ -105,7 +105,7 @@ export const BrowserTab: React.FC<BrowserTabProps> = ({
       data-tab-item="1"
       onMouseDown={handleMouseDown}
       title={tooltip}
-      className={`group flex items-center gap-[7px] rounded-t-[8px] select-none overflow-hidden transition-all duration-150 ease-out ${
+      className={`nv-tab-enter group flex items-center gap-[7px] rounded-t-[8px] select-none overflow-hidden transition-[max-width,min-width,padding,opacity,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] ${
         maximized ? 'h-[36px]' : 'h-[32px]'
       } ${
         isClosing

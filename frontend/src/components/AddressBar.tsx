@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppSettings } from '../types/browser';
 import { formatDisplayUrl, isInternalUrl, sendCommand } from '../bridge/ipc';
 import { LockIcon, ShieldIcon, StarIcon } from './Icons';
@@ -25,9 +25,27 @@ export const AddressBar: React.FC<AddressBarProps> = ({
   zoom,
   settings,
 }) => {
+  const boxRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(() => formatDisplayUrl(url));
+
+  const pushOmniboxQuery = useCallback(
+    (q: string) => {
+      if (!settings.autocomplete) return;
+      const el = boxRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      sendCommand({
+        type: 'OmniboxUpdate',
+        query: q,
+        x: Math.round(r.left),
+        y: Math.round(r.bottom),
+        width: Math.round(r.width),
+      });
+    },
+    [settings.autocomplete]
+  );
 
   useEffect(() => {
     if (!focused) {
@@ -43,16 +61,30 @@ export const AddressBar: React.FC<AddressBarProps> = ({
         el.select();
       }
     };
+    window.blurUrl = () => {
+      inputRef.current?.blur();
+    };
+    window.setOmniPreview = (val: string) => {
+      setDraft(val);
+    };
   }, []);
 
   const internal = isInternalUrl(url);
   const engName = ENGINE_LABELS[settings.search_engine] || 'Google';
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-      sendCommand({ type: 'Navigate', input: draft });
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      sendCommand({ type: 'OmniboxMove', delta: 1 });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      sendCommand({ type: 'OmniboxMove', delta: -1 });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      sendCommand({ type: 'OmniboxAccept', fallback: draft });
       inputRef.current?.blur();
     } else if (e.key === 'Escape') {
+      sendCommand({ type: 'OmniboxClose' });
       setDraft(formatDisplayUrl(url));
       inputRef.current?.blur();
     }
@@ -60,6 +92,7 @@ export const AddressBar: React.FC<AddressBarProps> = ({
 
   return (
     <div
+      ref={boxRef}
       data-omnibox="1"
       className={`flex-1 h-[30px] min-w-0 rounded-full border bg-[var(--nv-omni)] flex items-center pl-2.5 pr-1.5 gap-2 transition-colors ${
         focused
@@ -80,13 +113,29 @@ export const AddressBar: React.FC<AddressBarProps> = ({
       <input
         ref={inputRef}
         value={focused ? draft : formatDisplayUrl(url)}
-        onChange={(e) => setDraft(e.target.value)}
-        onFocus={(e) => {
-          setFocused(true);
-          setDraft(formatDisplayUrl(url));
-          requestAnimationFrame(() => e.target.select());
+        onChange={(e) => {
+          const next = e.target.value;
+          setDraft(next);
+          pushOmniboxQuery(next);
         }}
-        onBlur={() => setFocused(false)}
+        onClick={() => {
+          if (focused) {
+            pushOmniboxQuery(draft);
+          }
+        }}
+        onFocus={(e) => {
+          const currentVal = formatDisplayUrl(url);
+          setFocused(true);
+          setDraft(currentVal);
+          requestAnimationFrame(() => e.target.select());
+          if (currentVal.trim().length > 0) {
+            pushOmniboxQuery(currentVal);
+          }
+        }}
+        onBlur={() => {
+          setFocused(false);
+          window.setTimeout(() => sendCommand({ type: 'OmniboxClose' }), 90);
+        }}
         onKeyDown={handleKeyDown}
         spellCheck={false}
         autoComplete="off"

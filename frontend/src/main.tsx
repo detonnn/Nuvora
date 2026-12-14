@@ -4,6 +4,7 @@ import './index.css';
 import { BrowserWindow } from './components/BrowserWindow';
 import { ContextMenu } from './components/ContextMenu';
 import { NewTabPage } from './components/NewTabPage';
+import { OmniboxPopup } from './components/OmniboxPopup';
 import { SettingsPanel } from './components/SettingsPanel';
 
 function resolveSurface(): React.ReactNode {
@@ -20,6 +21,9 @@ function resolveSurface(): React.ReactNode {
   }
   if (surface === 'menu' || path === 'menu') {
     return <ContextMenu />;
+  }
+  if (surface === 'omnibox' || path === 'omnibox') {
+    return <OmniboxPopup />;
   }
   if (path === 'settings' || surface === 'settings') {
     return <SettingsPanel initialSection="started" />;

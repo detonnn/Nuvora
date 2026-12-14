@@ -60,6 +60,7 @@ pub struct AppSettings {
     pub strip_tracking: bool,
     pub clear_on_exit: bool,
     pub trackers_blocked: u64,
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -89,6 +90,7 @@ impl Default for AppSettings {
             strip_tracking: true,
             clear_on_exit: false,
             trackers_blocked: 0,
+            onboarding_completed: false,
         }
     }
 }
@@ -238,6 +240,58 @@ impl Storage {
 
     pub fn delete_bookmark(&self, id: i64) {
         let _ = self.conn.execute("DELETE FROM bookmarks WHERE id=?1", params![id]);
+    }
+
+    pub fn insert_bookmark_if_new(&self, url: &str, title: &str) -> bool {
+        let clean_url = url.trim();
+        if clean_url.is_empty() || self.is_bookmarked(clean_url) {
+            return false;
+        }
+        let clean_title = if title.trim().is_empty() { clean_url } else { title.trim() };
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO bookmarks(url,title,created_at) VALUES(?1,?2,strftime('%s','now'))",
+                params![clean_url, clean_title],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn search_bookmarks(&self, query: &str, limit: usize) -> Vec<BookmarkItem> {
+        let q = query.trim().to_ascii_lowercase();
+        let all = self.list_bookmarks();
+        if q.is_empty() {
+            return all.into_iter().take(limit).collect();
+        }
+        all.into_iter()
+            .filter(|b| {
+                b.title.to_ascii_lowercase().contains(&q)
+                    || b.url.to_ascii_lowercase().contains(&q)
+            })
+            .take(limit)
+            .collect()
+    }
+
+    pub fn search_history_distinct(&self, query: &str, limit: usize) -> Vec<HistoryItem> {
+        let q = query.trim().to_ascii_lowercase();
+        let recent = self.list_history(250);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in recent {
+            if !seen.insert(item.url.clone()) {
+                continue;
+            }
+            if q.is_empty()
+                || item.title.to_ascii_lowercase().contains(&q)
+                || item.url.to_ascii_lowercase().contains(&q)
+            {
+                out.push(item);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 }
 

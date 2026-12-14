@@ -1,8 +1,10 @@
 //! Browser shell: frameless tao window, React + TypeScript UI surfaces,
 //! and multi-tab Chromium (WebView2) content engine.
 mod engine;
+mod importer;
 mod ipc;
 mod omnibox;
+mod suggest;
 mod tabs;
 
 use crate::{
@@ -27,9 +29,10 @@ use tao::{
     event::{ElementState, Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     keyboard::KeyCode,
-    platform::windows::WindowBuilderExtWindows,
+    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
     window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
 };
+use suggest::{SuggestCache, SuggestionItem};
 use wry::{dpi, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 const TAB_ROW_H: f64 = 38.0;
@@ -45,9 +48,11 @@ pub enum UserEvent {
     Ipc(String),
     Title(u32, String),
     Loading(u32, bool, String),
+    RevealTab(u32),
     HistoryState { id: u32, can_go_back: bool, can_go_forward: bool },
     HtmlFullscreen { id: u32, fullscreen: bool },
     EscapeKey,
+    LiveSuggestionsReady(String),
     Navigate(u32, String),
     OpenPopupTab { opener_id: u32, url: String, private: bool },
     CosmeticDomScan { id: u32, url: String, classes: Vec<String>, ids: Vec<String> },
@@ -71,10 +76,20 @@ struct Browser {
     menu_wv: WebView,
     menu_open: bool,
     menu_opened_at: Instant,
+    omni_win: Window,
+    omni_wv: WebView,
+    omni_open: bool,
+    omni_query: String,
+    omni_anchor: (f64, f64, f64),
+    omni_items: Vec<SuggestionItem>,
+    omni_selected: i32,
+    suggest_cache: Arc<SuggestCache>,
     ipc_secret: String,
     last_layout: Cell<(u32, u32, u32, u32)>,
     proxy: EventLoopProxy<UserEvent>,
     tabs: Vec<Tab>,
+    retired_tabs: Vec<Tab>,
+    preclosed_tab: Option<u32>,
     closed_tabs: Vec<String>,
     active: usize,
     next_id: u32,
@@ -110,6 +125,35 @@ fn ui_surface_url(surface: &str) -> String {
     format!("http://brows.internal/{surface}?surface={surface}")
 }
 
+fn configure_noactivate_popup(win: &Window) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        let hwnd = HWND(win.hwnd() as _);
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            cur | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize),
+        );
+    }
+}
+
+fn set_noactivate_popup_visible(win: &Window, visible: bool) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
+        let hwnd = HWND(win.hwnd() as _);
+        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+    #[cfg(not(target_os = "windows"))]
+    win.set_visible(visible);
+}
+
 #[derive(Deserialize)]
 struct DomScanMsg {
     id: u32,
@@ -123,6 +167,7 @@ struct DomScanMsg {
 fn build_protocol_response(
     req: wry::http::Request<Vec<u8>>,
     storage: &Arc<Mutex<Storage>>,
+    suggest_cache: &Arc<SuggestCache>,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> wry::http::Response<Cow<'static, [u8]>> {
     let path = req.uri().path();
@@ -212,6 +257,90 @@ fn build_protocol_response(
             }
             json_resp(json!({"ok": true}))
         }
+        ("GET", "/api/suggest") => {
+            let raw_q = req
+                .uri()
+                .query()
+                .and_then(|qs| {
+                    url::form_urlencoded::parse(qs.as_bytes())
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.into_owned())
+                })
+                .unwrap_or_default();
+            let (items, engine) = storage
+                .lock()
+                .map(|g| {
+                    let cfg = g.load_settings();
+                    let eng = cfg.search_engine.clone();
+                    let list = suggest::build_suggestions(&raw_q, &cfg, &g, suggest_cache);
+                    (list, eng)
+                })
+                .unwrap_or_else(|_| (Vec::new(), "google".to_string()));
+            suggest_cache.spawn_live_fetch(&raw_q, &engine, proxy.clone());
+            json_resp(serde_json::to_value(items).unwrap_or_default())
+        }
+        ("GET", "/api/import/detect") => {
+            let browsers = importer::detect_installed_browsers();
+            json_resp(serde_json::to_value(browsers).unwrap_or_default())
+        }
+        ("POST", "/api/import/run") => {
+            let res = match serde_json::from_slice::<importer::ImportRequest>(req.body()) {
+                Ok(payload) => match storage.lock() {
+                    Ok(g) => {
+                        let out = importer::import_from_detected_browser(
+                            &payload.browser_id,
+                            payload.import_history,
+                            &g,
+                        );
+                        if let Ok(ref ok_res) = out {
+                            if ok_res.bookmarks_imported > 0 {
+                                let mut cfg = g.load_settings();
+                                if cfg.bookmarks_bar == "never" {
+                                    cfg.bookmarks_bar = "always".to_string();
+                                    let _ = g.save_settings(&cfg);
+                                }
+                            }
+                        }
+                        out
+                    }
+                    Err(_) => Err("Failed to access storage database.".to_string()),
+                },
+                Err(e) => Err(format!("Invalid import request: {e}")),
+            };
+            let _ = proxy.send_event(UserEvent::SettingsChanged);
+            match res {
+                Ok(r) => json_resp(serde_json::to_value(r).unwrap_or_default()),
+                Err(err) => json_resp(json!({"ok": false, "error": err})),
+            }
+        }
+        ("POST", "/api/import/html") => {
+            let html = std::str::from_utf8(req.body()).unwrap_or("");
+            let res = storage
+                .lock()
+                .map(|g| {
+                    let out = importer::import_from_html_string(html, &g);
+                    if out.bookmarks_imported > 0 {
+                        let mut cfg = g.load_settings();
+                        if cfg.bookmarks_bar == "never" {
+                            cfg.bookmarks_bar = "always".to_string();
+                            let _ = g.save_settings(&cfg);
+                        }
+                    }
+                    out
+                })
+                .ok();
+            let _ = proxy.send_event(UserEvent::SettingsChanged);
+            match res {
+                Some(r) => json_resp(serde_json::to_value(r).unwrap_or_default()),
+                None => json_resp(json!({"ok": false, "error": "Storage unavailable"})),
+            }
+        }
+        ("POST", "/api/system/default-browser") => {
+            match importer::register_and_open_default_browser_settings() {
+                Ok(()) => json_resp(json!({"ok": true})),
+                Err(err) => json_resp(json!({"ok": false, "error": err})),
+            }
+        }
         _ => resp(
             "text/html; charset=utf-8",
             Cow::Borrowed(include_bytes!("../../frontend/dist/index.html")),
@@ -265,6 +394,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let blocker = AdBlocker::new_with_background_sync(&data);
     let adblock_enabled = Arc::new(AtomicBool::new(initial_settings.adblock_enabled));
+    let suggest_cache = SuggestCache::new();
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let ipc_secret = format!("nv_{nanos:x}_{}", std::process::id());
@@ -293,12 +423,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size(LogicalSize::new(MENU_W, MENU_H))
         .build(&event_loop)?;
 
+    let omni_win = WindowBuilder::new()
+        .with_title("Nuvora Omnibox")
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_visible(false)
+        .with_focused(false)
+        .with_skip_taskbar(true)
+        .with_undecorated_shadow(true)
+        .with_owner_window(window.hwnd())
+        .with_inner_size(LogicalSize::new(560.0, 220.0))
+        .build(&event_loop)?;
+    configure_noactivate_popup(&omni_win);
+
     let p_chrome = proxy.clone();
     let st_chrome = Arc::clone(&storage);
+    let sc_chrome = Arc::clone(&suggest_cache);
     let pr_chrome = proxy.clone();
     let chrome = WebViewBuilder::new()
         .with_background_color(DARK_BG)
-        .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_chrome, &pr_chrome))
+        .with_custom_protocol("brows".into(), move |_id, req| {
+            build_protocol_response(req, &st_chrome, &sc_chrome, &pr_chrome)
+        })
         .with_url(&ui_surface_url("chrome"))
         .with_bounds(rect(0.0, 0.0, logical_size(&window).0, TAB_ROW_H + NAV_BAR_H))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -308,10 +454,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let p_vtabs = proxy.clone();
     let st_vtabs = Arc::clone(&storage);
+    let sc_vtabs = Arc::clone(&suggest_cache);
     let pr_vtabs = proxy.clone();
     let vtabs = WebViewBuilder::new()
         .with_background_color(DARK_BG)
-        .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_vtabs, &pr_vtabs))
+        .with_custom_protocol("brows".into(), move |_id, req| {
+            build_protocol_response(req, &st_vtabs, &sc_vtabs, &pr_vtabs)
+        })
         .with_url(&ui_surface_url("vtabs"))
         .with_bounds(rect(0.0, NAV_BAR_H, VTABS_W, 700.0))
         .with_visible(initial_settings.vertical_tabs)
@@ -322,15 +471,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let p_menu = proxy.clone();
     let st_menu = Arc::clone(&storage);
+    let sc_menu = Arc::clone(&suggest_cache);
     let pr_menu = proxy.clone();
     let menu_wv = WebViewBuilder::new()
         .with_background_color(DARK_BG)
-        .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_menu, &pr_menu))
+        .with_custom_protocol("brows".into(), move |_id, req| {
+            build_protocol_response(req, &st_menu, &sc_menu, &pr_menu)
+        })
         .with_url(&ui_surface_url("menu"))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = p_menu.send_event(UserEvent::Ipc(req.body().clone()));
         })
         .build(&menu_win)?;
+
+    let p_omni = proxy.clone();
+    let st_omni = Arc::clone(&storage);
+    let sc_omni = Arc::clone(&suggest_cache);
+    let pr_omni = proxy.clone();
+    let omni_wv = WebViewBuilder::new()
+        .with_background_color(DARK_BG)
+        .with_custom_protocol("brows".into(), move |_id, req| {
+            build_protocol_response(req, &st_omni, &sc_omni, &pr_omni)
+        })
+        .with_url(&ui_surface_url("omnibox"))
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let _ = p_omni.send_event(UserEvent::Ipc(req.body().clone()));
+        })
+        .build(&omni_win)?;
 
     engine::attach_accelerator_shortcuts(&chrome, proxy.clone(), true);
     engine::attach_accelerator_shortcuts(&vtabs, proxy.clone(), true);
@@ -344,10 +511,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         menu_wv,
         menu_open: false,
         menu_opened_at: Instant::now(),
+        omni_win,
+        omni_wv,
+        omni_open: false,
+        omni_query: String::new(),
+        omni_anchor: (120.0, 74.0, 520.0),
+        omni_items: Vec::new(),
+        omni_selected: 0,
+        suggest_cache,
         ipc_secret,
         last_layout: Cell::new((0, 0, 0, 0)),
         proxy,
         tabs: Vec::new(),
+        retired_tabs: Vec::new(),
+        preclosed_tab: None,
         closed_tabs: Vec::new(),
         active: 0,
         next_id: 1,
@@ -366,17 +543,38 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }),
     };
 
-    let startup_urls: Vec<String> = match b.settings.startup_mode.as_str() {
-        "continue" if !initial_session.is_empty() => initial_session,
-        "custom" => b
-            .settings
-            .startup_urls
-            .split(|c| c == ',' || c == '\n')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| omnibox::resolve_with_engine(s, &b.settings.search_engine))
-            .collect(),
-        _ => vec![HOME.to_string()],
+    let cli_urls: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .filter_map(|arg| {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = std::path::Path::new(trimmed);
+            if p.exists() {
+                url::Url::from_file_path(p).ok().map(|u| u.to_string())
+            } else {
+                Some(omnibox::resolve_with_engine(trimmed, &b.settings.search_engine))
+            }
+        })
+        .collect();
+
+    let startup_urls: Vec<String> = if !cli_urls.is_empty() {
+        cli_urls
+    } else {
+        match b.settings.startup_mode.as_str() {
+            "continue" if !initial_session.is_empty() => initial_session,
+            "custom" => b
+                .settings
+                .startup_urls
+                .split(|c| c == ',' || c == '\n')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| omnibox::resolve_with_engine(s, &b.settings.search_engine))
+                .collect(),
+            _ => vec![HOME.to_string()],
+        }
     };
     if startup_urls.is_empty() {
         b.new_tab(HOME, false)?;
@@ -399,10 +597,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 WindowEvent::Resized(_) => {
                     b.hide_menu();
+                    b.hide_omnibox();
                     b.layout();
                     b.sync_ui();
                 }
-                WindowEvent::Moved(_) => b.hide_menu(),
+                WindowEvent::Moved(_) => {
+                    b.hide_menu();
+                    b.hide_omnibox();
+                }
+                WindowEvent::Focused(false) => {
+                    b.hide_omnibox();
+                }
                 WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
                     if event.state == ElementState::Pressed && !event.repeat =>
                 {
@@ -424,6 +629,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(UserEvent::Exit) => {
                 b.hide_menu();
+                b.hide_omnibox();
                 b.on_exit();
                 *cf = ControlFlow::Exit;
             }
@@ -628,6 +834,7 @@ impl Browser {
     }
 
     fn open_menu(&mut self) {
+        self.hide_omnibox();
         if self.menu_open {
             self.hide_menu();
             return;
@@ -653,7 +860,133 @@ impl Browser {
         }
     }
 
+    fn hide_omnibox(&mut self) {
+        if self.omni_open {
+            set_noactivate_popup_visible(&self.omni_win, false);
+            self.omni_open = false;
+            self.omni_selected = 0;
+        }
+    }
+
+    fn render_omnibox_popup(&mut self, reset_selection: bool) {
+        if !self.settings.autocomplete || self.is_fullscreen() {
+            self.hide_omnibox();
+            return;
+        }
+        let items = self
+            .storage
+            .lock()
+            .map(|g| {
+                suggest::build_suggestions(&self.omni_query, &self.settings, &g, &self.suggest_cache)
+            })
+            .unwrap_or_default();
+
+        if items.is_empty() {
+            self.omni_items.clear();
+            self.hide_omnibox();
+            return;
+        }
+
+        if reset_selection {
+            self.omni_selected = 0;
+        } else if self.omni_selected >= items.len() as i32 {
+            self.omni_selected = (items.len() as i32 - 1).max(0);
+        }
+        self.omni_items = items;
+
+        let scale = self.window.scale_factor();
+        let pos = self.window.inner_position().unwrap_or(PhysicalPosition::new(100, 100));
+        let (ax, ay, aw) = self.omni_anchor;
+        let pop_w = aw.clamp(340.0, 920.0);
+        let pop_h = (self.omni_items.len() as f64 * 42.0 + 12.0).clamp(54.0, 360.0);
+        let lx = (pos.x as f64 / scale) + ax;
+        let ly = (pos.y as f64 / scale) + ay + 4.0;
+
+        self.omni_win.set_inner_size(LogicalSize::new(pop_w, pop_h));
+        self.omni_win
+            .set_outer_position(LogicalPosition::new(lx.max(0.0), ly.max(0.0)));
+
+        let payload = json!({
+            "items": self.omni_items,
+            "selected": self.omni_selected,
+        });
+        let _ = self
+            .omni_wv
+            .evaluate_script(&format!("window.renderOmni&&window.renderOmni({payload})"));
+
+        if !self.omni_open {
+            self.omni_open = true;
+            set_noactivate_popup_visible(&self.omni_win, true);
+        }
+    }
+
+    fn update_omnibox(&mut self, query: String, x: f64, y: f64, width: f64) {
+        self.hide_menu();
+        self.omni_query = query.clone();
+        if width > 50.0 {
+            self.omni_anchor = (x, y, width);
+        }
+        self.render_omnibox_popup(true);
+
+        let is_priv = self.tabs.get(self.active).map_or(false, |t| t.private);
+        if !is_priv && self.settings.autocomplete {
+            self.suggest_cache.spawn_live_fetch(
+                &query,
+                &self.settings.search_engine,
+                self.proxy.clone(),
+            );
+        }
+    }
+
+    fn move_omnibox_selection(&mut self, delta: i32) {
+        if !self.omni_open || self.omni_items.is_empty() {
+            return;
+        }
+        let len = self.omni_items.len() as i32;
+        self.omni_selected = (self.omni_selected + delta).rem_euclid(len);
+        let payload = json!({
+            "items": self.omni_items,
+            "selected": self.omni_selected,
+        });
+        let _ = self
+            .omni_wv
+            .evaluate_script(&format!("window.renderOmni&&window.renderOmni({payload})"));
+
+        if let Some(item) = self.omni_items.get(self.omni_selected as usize) {
+            if item.command.is_none() {
+                if let Ok(val_json) = serde_json::to_string(&item.value) {
+                    let _ = self
+                        .chrome
+                        .evaluate_script(&format!("window.setOmniPreview&&window.setOmniPreview({val_json})"));
+                }
+            }
+        }
+    }
+
+    fn execute_omnibox_choice(&mut self, index: usize) {
+        let Some(item) = self.omni_items.get(index).cloned() else {
+            self.hide_omnibox();
+            return;
+        };
+        self.hide_omnibox();
+        let _ = self.chrome.evaluate_script("window.blurUrl&&window.blurUrl()");
+
+        if let Some(cmd_str) = item.command {
+            if let Some(parsed) = parse_ipc_message(&cmd_str) {
+                self.dispatch_command(parsed);
+            }
+            return;
+        }
+
+        let target_url = omnibox::resolve_with_engine(&item.value, &self.settings.search_engine);
+        if let Some(t) = self.tabs.get(self.active) {
+            let _ = t.webview.load_url(&target_url);
+            let _ = t.webview.focus();
+        }
+    }
+
     fn new_tab(&mut self, url: &str, private: bool) -> wry::Result<()> {
+        self.hide_omnibox();
         let id = self.next_id;
         self.next_id += 1;
         let (p1, p2, p3, p_proto, p_ipc, p_popup) = (
@@ -665,15 +998,23 @@ impl Browser {
             self.proxy.clone(),
         );
         let st_proto = Arc::clone(&self.storage);
+        let sc_proto = Arc::clone(&self.suggest_cache);
         let st_nav = Arc::clone(&self.storage);
         let secret_prefix = format!("{}:", self.ipc_secret);
         let init_js =
             shield_script::build_tab_init_script(id, &self.ipc_secret, self.settings.adblock_enabled);
         let is_internal_target = omnibox::is_internal(url);
 
+        // Build hidden while another tab (or retired tab) is visible on screen so WebView2 warms up
+        // off-screen and cross-swaps cleanly without any unpainted frame blink.
+        let show_immediately = self.tabs.is_empty() && self.retired_tabs.is_empty();
+
         let mut builder = WebViewBuilder::new()
             .with_background_color(DARK_BG)
-            .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_proto, &p_proto))
+            .with_visible(show_immediately)
+            .with_custom_protocol("brows".into(), move |_id, req| {
+                build_protocol_response(req, &st_proto, &sc_proto, &p_proto)
+            })
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 if let Some(cmd) = req.body().strip_prefix(&secret_prefix) {
@@ -768,16 +1109,49 @@ impl Browser {
             url: url.into(),
             private,
             loading: true,
+            revealed: show_immediately,
             can_go_back: false,
             can_go_forward: false,
             zoom: 100,
         });
         self.active = self.tabs.len() - 1;
-        self.show_active();
+        self.layout();
+        self.sync_ui();
         if omnibox::is_newtab(url) {
             self.focus_omnibox();
         }
+        if !show_immediately {
+            let p_rev = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(65));
+                let _ = p_rev.send_event(UserEvent::RevealTab(id));
+            });
+        }
         Ok(())
+    }
+
+    fn reveal_tab(&mut self, id: u32) {
+        let Some(i) = self.index(id) else { return };
+        if self.tabs[i].revealed && self.retired_tabs.is_empty() {
+            return;
+        }
+        self.tabs[i].revealed = true;
+        if i == self.active {
+            self.layout();
+            let _ = self.tabs[i].webview.set_visible(true);
+            for (idx, t) in self.tabs.iter().enumerate() {
+                if idx != self.active {
+                    let _ = t.webview.set_visible(false);
+                }
+            }
+            for old in self.retired_tabs.drain(..) {
+                let _ = old.webview.set_visible(false);
+                drop(old);
+            }
+            if !omnibox::is_newtab(&self.tabs[i].url) {
+                let _ = self.tabs[i].webview.focus();
+            }
+        }
     }
 
     fn index(&self, id: u32) -> Option<usize> {
@@ -785,35 +1159,49 @@ impl Browser {
     }
 
     fn preclose_tab(&mut self, id: u32) {
+        self.hide_omnibox();
         let Some(i) = self.index(id) else { return };
         if i == self.active && self.tabs.len() > 1 {
             let next = if i > 0 { i - 1 } else { 1 };
             self.active = next;
-            if let Some(nt) = self.tabs.get(self.active) {
-                let _ = nt.webview.set_visible(true);
-            }
-            let _ = self.tabs[i].webview.set_visible(false);
+            self.tabs[next].revealed = true;
             self.layout();
+            let _ = self.tabs[next].webview.set_visible(true);
+            let _ = self.tabs[i].webview.set_visible(false);
+            self.preclosed_tab = Some(id);
         }
     }
 
     fn close_tab(&mut self, id: u32) {
+        self.hide_omnibox();
         if self.html_fullscreen_tab == Some(id) {
             self.html_fullscreen_tab = None;
             self.sync_fullscreen_layout();
         }
+        let was_preclosed = self.preclosed_tab.take() == Some(id);
         let Some(i) = self.index(id) else { return };
         if !self.tabs[i].private && !omnibox::is_newtab(&self.tabs[i].url) {
             self.closed_tabs.push(self.tabs[i].url.clone());
         }
         if self.tabs.len() == 1 {
-            let _ = self.new_tab(HOME, false);
+            if !self.tabs[0].private && omnibox::is_newtab(&self.tabs[0].url) {
+                self.focus_omnibox();
+                return;
+            }
             let old = self.tabs.remove(0);
-            self.active = 0;
-            self.show_active();
-            let _ = old.webview.set_visible(false);
-            drop(old);
-            self.focus_omnibox();
+            self.retired_tabs.push(old);
+            let _ = self.new_tab(HOME, false);
+            return;
+        }
+        if was_preclosed {
+            if i < self.active {
+                self.active -= 1;
+            }
+            let removed = self.tabs.remove(i);
+            let _ = removed.webview.set_visible(false);
+            self.layout();
+            self.sync_ui();
+            drop(removed);
             return;
         }
         let next_active = if i < self.active {
@@ -824,7 +1212,8 @@ impl Browser {
             self.active
         };
         let replacement_idx = if next_active >= i { next_active + 1 } else { next_active };
-        if let Some(rep) = self.tabs.get(replacement_idx) {
+        if let Some(rep) = self.tabs.get_mut(replacement_idx) {
+            rep.revealed = true;
             let _ = rep.webview.set_visible(true);
         }
         let removed = self.tabs.remove(i);
@@ -835,10 +1224,12 @@ impl Browser {
     }
 
     fn switch_to(&mut self, id: u32) {
+        self.hide_omnibox();
         if let Some(i) = self.index(id) {
             if i != self.active {
                 self.exit_html_fullscreen_if_needed();
                 self.active = i;
+                self.tabs[i].revealed = true;
                 self.show_active();
             }
         }
@@ -1007,6 +1398,17 @@ impl Browser {
             }
             UserEvent::EscapeKey => {
                 self.hide_menu();
+                self.hide_omnibox();
+            }
+            UserEvent::RevealTab(id) => {
+                self.reveal_tab(id);
+            }
+            UserEvent::LiveSuggestionsReady(q) => {
+                if self.omni_open
+                    && self.omni_query.trim().eq_ignore_ascii_case(q.trim())
+                {
+                    self.render_omnibox_popup(false);
+                }
             }
             UserEvent::SettingsChanged => {
                 self.flush_blocked_counter();
@@ -1054,6 +1456,7 @@ impl Browser {
                 }
                 self.sync_ui();
                 if !started {
+                    self.reveal_tab(id);
                     if let Some(s) = &mut self.smoke {
                         s.tab_loaded = true;
                     }
@@ -1130,15 +1533,49 @@ impl Browser {
             },
             UiCommand::Menu { action } => match action.as_str() {
                 "toggle" => self.open_menu(),
-                "close" => self.hide_menu(),
+                "close" => {
+                    self.hide_menu();
+                    self.hide_omnibox();
+                }
                 "expand" => self.position_menu(true),
                 "collapse" => self.position_menu(false),
                 _ => {}
             },
             UiCommand::Navigate { input } => {
+                self.hide_omnibox();
                 let url = omnibox::resolve_with_engine(&input, &self.settings.search_engine);
                 if let Some(t) = self.tabs.get(self.active) {
                     let _ = t.webview.load_url(&url);
+                    let _ = t.webview.focus();
+                }
+            }
+            UiCommand::OmniboxUpdate { query, x, y, width } => {
+                self.update_omnibox(query, x as f64, y as f64, width as f64);
+            }
+            UiCommand::OmniboxClose => {
+                self.hide_omnibox();
+            }
+            UiCommand::OmniboxMove { delta } => {
+                self.move_omnibox_selection(delta);
+            }
+            UiCommand::OmniboxPick { index } => {
+                self.execute_omnibox_choice(index);
+            }
+            UiCommand::OmniboxAccept { fallback } => {
+                if self.omni_open && !self.omni_items.is_empty() {
+                    let idx = self.omni_selected.max(0) as usize;
+                    if idx < self.omni_items.len()
+                        && (idx > 0 || self.omni_items[0].command.is_some())
+                    {
+                        self.execute_omnibox_choice(idx);
+                        return;
+                    }
+                }
+                self.hide_omnibox();
+                let url = omnibox::resolve_with_engine(&fallback, &self.settings.search_engine);
+                if let Some(t) = self.tabs.get(self.active) {
+                    let _ = t.webview.load_url(&url);
+                    let _ = t.webview.focus();
                 }
             }
             UiCommand::Home => {

@@ -54,6 +54,36 @@ html, body, #root {
   color: var(--nv-fg);
 }
 
+@keyframes nvTabEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.nv-tab-enter {
+  animation: nvTabEnter 165ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes nvFadeScaleIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.nv-pop-enter {
+  animation: nvFadeScaleIn 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }

@@ -28,6 +28,36 @@ export interface AppSettings {
   strip_tracking: boolean;
   clear_on_exit: boolean;
   trackers_blocked: number;
+  onboarding_completed: boolean;
+}
+
+export interface SuggestionItem {
+  kind: 'search' | 'site' | 'command' | 'bookmark' | 'history';
+  title: string;
+  subtitle: string;
+  value: string;
+  command?: string;
+}
+
+export interface OmniboxState {
+  items: SuggestionItem[];
+  selected: number;
+}
+
+export interface DetectedBrowser {
+  id: string;
+  name: string;
+  profile: string;
+  bookmarks_count: number;
+  has_history: boolean;
+}
+
+export interface ImportResult {
+  ok: boolean;
+  source_name?: string;
+  bookmarks_imported?: number;
+  history_imported?: number;
+  error?: string;
 }
 
 export interface TabInfo {
@@ -113,4 +143,9 @@ export type UiCommand =
   | { type: 'ClearData' }
   | { type: 'Print' }
   | { type: 'Menu'; action: 'toggle' | 'close' | 'expand' | 'collapse' }
-  | { type: 'Window'; action: WindowAction };
+  | { type: 'Window'; action: WindowAction }
+  | { type: 'OmniboxUpdate'; query: string; x: number; y: number; width: number }
+  | { type: 'OmniboxClose' }
+  | { type: 'OmniboxMove'; delta: number }
+  | { type: 'OmniboxPick'; index: number }
+  | { type: 'OmniboxAccept'; fallback: string };

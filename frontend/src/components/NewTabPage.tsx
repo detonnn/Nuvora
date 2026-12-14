@@ -1,7 +1,17 @@
-import React, { useEffect, useState } from 'react';
-import type { AppSettings, SearchEngineId } from '../types/browser';
-import { DEFAULT_SETTINGS } from '../bridge/ipc';
-import { CloseIcon, ImageIcon, PlusIcon, SettingsIcon } from './Icons';
+import React, { useEffect, useRef, useState } from 'react';
+import type { AppSettings, SearchEngineId, SuggestionItem } from '../types/browser';
+import { DEFAULT_SETTINGS, getFaviconUrl } from '../bridge/ipc';
+import {
+  ClockIcon,
+  CloseIcon,
+  GlobeIcon,
+  ImageIcon,
+  PlusIcon,
+  SearchIcon,
+  SettingsIcon,
+  StarIcon,
+} from './Icons';
+import { WelcomeModal } from './WelcomeModal';
 
 interface SiteTile {
   n: string;
@@ -40,6 +50,7 @@ const SEARCH_URLS: Record<SearchEngineId, string> = {
 
 export const NewTabPage: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [showWelcome, setShowWelcome] = useState(false);
   const [sites, setSites] = useState<SiteTile[]>(() => {
     try {
       const raw = localStorage.getItem('nuvora_sites');
@@ -56,6 +67,11 @@ export const NewTabPage: React.FC = () => {
   });
 
   const [query, setQuery] = useState('');
+  const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
+  const [selIdx, setSelIdx] = useState(-1);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const pollTimerRef = useRef<number | null>(null);
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [customUrl, setCustomUrl] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
@@ -65,9 +81,47 @@ export const NewTabPage: React.FC = () => {
   useEffect(() => {
     fetch('/api/settings')
       .then((r) => r.json())
-      .then((cfg: AppSettings) => setSettings({ ...DEFAULT_SETTINGS, ...cfg }))
+      .then((cfg: AppSettings) => {
+        const merged = { ...DEFAULT_SETTINGS, ...cfg };
+        setSettings(merged);
+        if (cfg.onboarding_completed === false) {
+          setShowWelcome(true);
+        }
+      })
       .catch(() => {});
   }, []);
+
+  const fetchSuggestions = (q: string) => {
+    if (!settings.autocomplete) {
+      setSuggestions([]);
+      return;
+    }
+    const loadOnce = () => {
+      fetch(`/api/suggest?q=${encodeURIComponent(q)}`)
+        .then((r) => r.json())
+        .then((items: SuggestionItem[]) => setSuggestions(items || []))
+        .catch(() => {});
+    };
+    loadOnce();
+    if (pollTimerRef.current) window.clearTimeout(pollTimerRef.current);
+    if (q.trim().length >= 2) {
+      pollTimerRef.current = window.setTimeout(loadOnce, 180);
+    }
+  };
+
+  const completeOnboarding = async () => {
+    setShowWelcome(false);
+    try {
+      const latest: AppSettings = await fetch('/api/settings').then((r) => r.json());
+      const next = { ...DEFAULT_SETTINGS, ...latest, onboarding_completed: true };
+      setSettings(next);
+      await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+    } catch {}
+  };
 
   const saveSites = (next: SiteTile[]) => {
     setSites(next);
@@ -83,15 +137,65 @@ export const NewTabPage: React.FC = () => {
     } catch {}
   };
 
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    const v = query.trim();
+  const navigateRawInput = (raw: string) => {
+    const v = raw.trim();
     if (!v) return;
+    if (/^(https?:\/\/|http:\/\/brows\.internal)/i.test(v)) {
+      window.location.href = v;
+      return;
+    }
+    if (v.startsWith('nuvora://') || v.startsWith('brows://')) {
+      const page = v.replace(/^(nuvora|brows):\/\//i, '').replace(/\/+$/, '');
+      window.location.href = `http://brows.internal/${page || 'newtab'}`;
+      return;
+    }
     if (!/\s/.test(v) && (v.includes('.') || v.startsWith('localhost'))) {
       window.location.href = /^https?:\/\//i.test(v) ? v : `https://${v}`;
     } else {
       const prefix = SEARCH_URLS[settings.search_engine] || SEARCH_URLS.google;
       window.location.href = prefix + encodeURIComponent(v);
+    }
+  };
+
+  const pickSuggestion = (item: SuggestionItem) => {
+    setSearchFocused(false);
+    if (item.command) {
+      if (item.command === 'open:settings') {
+        window.location.href = 'http://brows.internal/settings';
+      } else if (item.command === 'open:history') {
+        window.location.href = 'http://brows.internal/history';
+      } else if (item.command === 'open:bookmarks') {
+        window.location.href = 'http://brows.internal/bookmarks';
+      } else {
+        navigateRawInput(item.value);
+      }
+      return;
+    }
+    navigateRawInput(item.value);
+  };
+
+  const handleSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selIdx >= 0 && selIdx < suggestions.length) {
+      pickSuggestion(suggestions[selIdx]);
+      return;
+    }
+    navigateRawInput(query);
+  };
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!suggestions.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = (selIdx + 1) % suggestions.length;
+      setSelIdx(next);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = selIdx <= 0 ? suggestions.length - 1 : selIdx - 1;
+      setSelIdx(next);
+    } else if (e.key === 'Escape') {
+      setSearchFocused(false);
+      setSelIdx(-1);
     }
   };
 
@@ -130,6 +234,7 @@ export const NewTabPage: React.FC = () => {
   const timeSaved = sec >= 60 ? `${Math.round(sec / 60)} min` : `${sec}s`;
 
   const isBlank = settings.newtab_shows === 'blank';
+  const showDropdown = searchFocused && suggestions.length > 0;
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#101115] text-[#f1f3f5] select-none">
@@ -213,20 +318,80 @@ export const NewTabPage: React.FC = () => {
               )}
             </div>
 
-            <form
-              onSubmit={handleSearch}
-              className="w-[min(540px,88vw)] h-[44px] rounded-xl bg-[#16181e]/80 backdrop-blur-xl border border-white/12 focus-within:border-[#a5b4fc] focus-within:bg-[#12141a]/95 flex items-center px-3.5 gap-3 shadow-[0_12px_32px_rgba(0,0,0,0.32)] transition-colors"
-            >
-              <img src="/logo.png" alt="" className="w-[19px] h-[19px] shrink-0" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="Ask anything, find anything..."
-                className="flex-1 bg-transparent border-0 outline-none text-[#f3f4f6] text-[14px] placeholder:text-gray-400"
-              />
-            </form>
+            <div className="relative w-[min(540px,88vw)] z-20">
+              <form
+                onSubmit={handleSearch}
+                className="w-full h-[44px] rounded-xl bg-[#16181e]/85 backdrop-blur-xl border border-white/12 focus-within:border-[#a5b4fc] focus-within:bg-[#12141a]/95 flex items-center px-3.5 gap-3 shadow-[0_12px_32px_rgba(0,0,0,0.32)] transition-colors"
+              >
+                <img src="/logo.png" alt="" className="w-[19px] h-[19px] shrink-0" />
+                <input
+                  value={query}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setQuery(next);
+                    setSelIdx(-1);
+                    setSearchFocused(true);
+                    fetchSuggestions(next);
+                  }}
+                  onFocus={() => {
+                    setSearchFocused(true);
+                    fetchSuggestions(query);
+                  }}
+                  onBlur={() => {
+                    window.setTimeout(() => setSearchFocused(false), 120);
+                  }}
+                  onKeyDown={handleSearchKeyDown}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="Ask anything, find anything..."
+                  className="flex-1 bg-transparent border-0 outline-none text-[#f3f4f6] text-[14px] placeholder:text-gray-400"
+                />
+              </form>
+
+              {showDropdown && (
+                <div className="nv-pop-enter absolute left-0 right-0 top-[50px] bg-[#15171f]/96 backdrop-blur-xl border border-white/14 rounded-xl p-1.5 shadow-[0_20px_48px_rgba(0,0,0,0.55)] flex flex-col gap-0.5 max-h-[290px] overflow-y-auto">
+                  {suggestions.map((item, idx) => {
+                    const active = idx === selIdx;
+                    const fav = item.value.startsWith('http') ? getFaviconUrl(item.value) : null;
+                    return (
+                      <button
+                        key={`${item.kind}-${item.title}-${idx}`}
+                        type="button"
+                        onMouseDown={(ev) => {
+                          ev.preventDefault();
+                          pickSuggestion(item);
+                        }}
+                        className={`w-full h-[38px] px-2.5 rounded-lg flex items-center gap-2.5 text-left transition-colors ${
+                          active
+                            ? 'bg-[#a5b4fc]/18 text-white'
+                            : 'text-[#e3e6ee] hover:bg-white/[0.07]'
+                        }`}
+                      >
+                        <div className="w-6 h-6 rounded-md bg-white/[0.05] grid place-items-center shrink-0">
+                          {item.kind === 'search' ? (
+                            <SearchIcon className="w-3.5 h-3.5 text-[#9ca3b4]" />
+                          ) : item.kind === 'command' ? (
+                            <SettingsIcon className="w-3.5 h-3.5 text-[#a5b4fc]" />
+                          ) : item.kind === 'bookmark' ? (
+                            <StarIcon filled className="w-3.5 h-3.5 text-[#a5b4fc]" />
+                          ) : fav ? (
+                            <img src={fav} alt="" className="w-3.5 h-3.5 rounded-[3px]" />
+                          ) : item.kind === 'history' ? (
+                            <ClockIcon className="w-3.5 h-3.5 text-[#9ca3b4]" />
+                          ) : (
+                            <GlobeIcon className="w-3.5 h-3.5 text-[#9ca3b4]" />
+                          )}
+                        </div>
+                        <span className="text-[13px] font-medium truncate">{item.title}</span>
+                        <span className="text-[11.5px] text-[#8a909f] truncate">
+                          &mdash; {item.subtitle}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -368,6 +533,10 @@ export const NewTabPage: React.FC = () => {
             </div>
           </form>
         </div>
+      )}
+
+      {showWelcome && (
+        <WelcomeModal mode="first-run" onComplete={completeOnboarding} />
       )}
     </div>
   );

@@ -82,6 +82,23 @@ Source: "{#RepoRoot}\ui\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "{#MyAppName} — {#MyAppTagline}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "{#MyAppName} — {#MyAppTagline}"
 
+[Registry]
+; Register Nuvora in Windows Default Apps (HTTP, HTTPS, .htm, .html)
+Root: HKA; Subkey: "Software\Classes\NuvoraHTML"; ValueType: string; ValueName: ""; ValueData: "Nuvora Web Document"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\NuvoraHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"
+Root: HKA; Subkey: "Software\Classes\NuvoraHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora"; ValueType: string; ValueName: ""; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "{#MyAppName} — {#MyAppTagline}"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\{#MyAppExeName}"",0"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "NuvoraHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "NuvoraHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "NuvoraHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Nuvora\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "NuvoraHTML"
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Nuvora"; ValueData: "Software\Clients\StartMenuInternet\Nuvora\Capabilities"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 

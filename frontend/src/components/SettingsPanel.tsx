@@ -11,6 +11,7 @@ import {
   UserIcon,
   WindowCardIcon,
 } from './Icons';
+import { WelcomeModal } from './WelcomeModal';
 
 type SectionId = 'started' | 'appearance' | 'tabs' | 'privacy' | 'history' | 'bookmarks';
 
@@ -24,6 +25,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [bmTitle, setBmTitle] = useState('');
   const [bmUrl, setBmUrl] = useState('');
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
@@ -194,6 +196,45 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                       placeholder="Profile name"
                       className="h-9 w-[215px] rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
                     />
+                  </Row>
+                )}
+
+                {matchesQuery('Default browser make nuvora main') && (
+                  <Row
+                    label="Default browser"
+                    sub="Register Nuvora and open Windows Default Apps to make Nuvora your main browser"
+                  >
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const r = await fetch('/api/system/default-browser', { method: 'POST' }).then((x) =>
+                          x.json()
+                        );
+                        showToast(
+                          r.ok
+                            ? 'Opened Windows Default Apps — select Nuvora'
+                            : 'Could not open Windows Default Apps'
+                        );
+                      }}
+                      className="h-[34px] px-4 rounded-full bg-[#a5b4fc] hover:bg-[#b8c4fd] text-[#12141b] font-semibold text-[12.5px] transition-colors shrink-0"
+                    >
+                      Set as default
+                    </button>
+                  </Row>
+                )}
+
+                {matchesQuery('Import bookmarks and settings history chrome edge brave html') && (
+                  <Row
+                    label="Import bookmarks and browsing data"
+                    sub="Import bookmarks & history from Chrome, Edge, Brave, or an HTML file"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setImportModalOpen(true)}
+                      className="h-[34px] px-4 rounded-full border border-[#363a47] bg-[#1e2029] hover:bg-[#272a35] text-[#e4e6eb] text-[12.5px] font-medium transition-colors shrink-0"
+                    >
+                      Import data...
+                    </button>
                   </Row>
                 )}
 
@@ -635,6 +676,17 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
       >
         {toastMsg || 'Saved'}
       </div>
+
+      {importModalOpen && (
+        <WelcomeModal
+          mode="import-only"
+          onComplete={() => {
+            setImportModalOpen(false);
+            loadBookmarks();
+            loadHistory();
+          }}
+        />
+      )}
     </div>
   );
 };

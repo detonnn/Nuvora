@@ -1,12 +1,22 @@
 import { useEffect, useState } from 'react';
-import type { AppSettings, BrowserState, MenuState, TabInfo, UiCommand } from '../types/browser';
+import type {
+  AppSettings,
+  BrowserState,
+  MenuState,
+  OmniboxState,
+  TabInfo,
+  UiCommand,
+} from '../types/browser';
 
 declare global {
   interface Window {
     ipc?: { postMessage: (msg: string) => void };
     render?: (state: BrowserState) => void;
     renderMenu?: (state: MenuState) => void;
+    renderOmni?: (state: OmniboxState) => void;
+    setOmniPreview?: (value: string) => void;
     focusUrl?: () => void;
+    blurUrl?: () => void;
     animateClose?: (id: number) => void;
   }
 }
@@ -36,6 +46,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   strip_tracking: true,
   clear_on_exit: false,
   trackers_blocked: 0,
+  onboarding_completed: true,
 };
 
 const INITIAL_STATE: BrowserState = {
