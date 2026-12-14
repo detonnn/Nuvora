@@ -6,7 +6,7 @@ mod omnibox;
 mod tabs;
 
 use crate::{
-    adblock::AdBlocker,
+    adblock::{shield_script, AdBlocker},
     privacy,
     storage::{AppSettings, Storage},
 };
@@ -46,7 +46,8 @@ pub enum UserEvent {
     Loading(u32, bool, String),
     HistoryState { id: u32, can_go_back: bool, can_go_forward: bool },
     Navigate(u32, String),
-    OpenPopupTab { url: String, private: bool },
+    OpenPopupTab { opener_id: u32, url: String, private: bool },
+    CosmeticDomScan { id: u32, url: String, classes: Vec<String>, ids: Vec<String> },
     TrackerBlocked,
     SettingsChanged,
     Exit,
@@ -96,76 +97,14 @@ fn ui_surface_url(surface: &str) -> String {
     format!("http://brows.internal/{surface}?surface={surface}")
 }
 
-fn make_tab_init_script(secret: &str) -> String {
-    format!(
-        r#"(()=>{{
-const TOK="{secret}:";
-const raw=window.ipc&&window.ipc.postMessage?window.ipc.postMessage.bind(window.ipc):null;
-if(!raw)return;
-try{{delete window.ipc;}}catch(_){{}}
-const send=m=>raw(TOK+m);
-window.addEventListener('mousedown',()=>send('menu:close'),true);
-window.addEventListener('mouseup',e=>{{
-  if(e.button===3){{e.preventDefault();send('back');}}
-  else if(e.button===4){{e.preventDefault();send('fwd');}}
-}},true);
-let wAcc=0,wTs=0;
-window.addEventListener('wheel',e=>{{
-  if(!e.ctrlKey)return;
-  e.preventDefault();
-  e.stopPropagation();
-  const now=performance.now();
-  if(now-wTs>250)wAcc=0;
-  wTs=now;
-  wAcc+=e.deltaY;
-  if(Math.abs(wAcc)>=35){{
-    send(wAcc<0?'zoom:in':'zoom:out');
-    wAcc=0;
-  }}
-}},{{passive:false,capture:true}});
-window.addEventListener('keydown',e=>{{
-  const k=(e.key||'').toLowerCase();
-  const c=e.code||'';
-  if(e.key==='F5'){{e.preventDefault();send('reload');return;}}
-  if(e.key==='F6'){{e.preventDefault();send('focus_url');return;}}
-  if(e.key==='F11'){{e.preventDefault();send('fullscreen');return;}}
-  if(e.altKey&&!e.ctrlKey&&!e.metaKey){{
-    if(k==='d'){{e.preventDefault();send('focus_url');}}
-    else if(e.key==='ArrowLeft'){{e.preventDefault();send('back');}}
-    else if(e.key==='ArrowRight'){{e.preventDefault();send('fwd');}}
-    return;
-  }}
-  if(!e.ctrlKey||e.altKey)return;
-  if(e.key==='Tab'||e.key==='PageDown'||e.key==='PageUp'){{
-    e.preventDefault();
-    send((e.shiftKey||e.key==='PageUp')?'tab:prev':'tab:next');
-    return;
-  }}
-  let cmd=null;
-  if(e.key==='F4')cmd='key_close';
-  else if(e.key==='Delete'&&e.shiftKey)cmd='clear:data';
-  else if(k==='t'&&e.shiftKey)cmd='reopen';
-  else if(k==='t')cmd='new';
-  else if(k==='n'&&e.shiftKey)cmd='newp';
-  else if(k==='n')cmd='newwin';
-  else if(k==='w')cmd='key_close';
-  else if(k==='l')cmd='focus_url';
-  else if(k==='r')cmd='reload';
-  else if(k==='h')cmd='open:history';
-  else if(k==='j')cmd='downloads';
-  else if(k==='p')cmd='print';
-  else if(k==='b'&&e.shiftKey)cmd='bmbar:toggle';
-  else if(k==='b'||(k==='o'&&e.shiftKey))cmd='open:bookmarks';
-  else if(k==='d')cmd='bookmark:toggle';
-  else if(k===',')cmd='open:settings';
-  else if(k==='='||k==='+'||c==='Equal'||c==='NumpadAdd')cmd='zoom:in';
-  else if(k==='-'||k==='_'||c==='Minus'||c==='NumpadSubtract')cmd='zoom:out';
-  else if(k==='0'||c==='Digit0'||c==='Numpad0')cmd='zoom:reset';
-  else if(k>='1'&&k<='9')cmd='tab:idx:'+k;
-  if(cmd){{e.preventDefault();e.stopPropagation();send(cmd);}}
-}},true);
-}})();"#
-    )
+#[derive(Deserialize)]
+struct DomScanMsg {
+    id: u32,
+    url: String,
+    #[serde(default)]
+    c: Vec<String>,
+    #[serde(default)]
+    i: Vec<String>,
 }
 
 fn build_protocol_response(
@@ -280,7 +219,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let initial_session = raw_storage.load_session();
     let storage = Arc::new(Mutex::new(raw_storage));
 
-    let blocker = Arc::new(AdBlocker::default_engine());
+    let blocker = AdBlocker::new_with_background_sync(&data);
     let adblock_enabled = Arc::new(AtomicBool::new(initial_settings.adblock_enabled));
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -555,27 +494,42 @@ impl Browser {
         let st_proto = Arc::clone(&self.storage);
         let st_nav = Arc::clone(&self.storage);
         let secret_prefix = format!("{}:", self.ipc_secret);
-        let init_js = make_tab_init_script(&self.ipc_secret);
+        let init_js =
+            shield_script::build_tab_init_script(id, &self.ipc_secret, self.settings.adblock_enabled);
+        let is_internal_target = omnibox::is_internal(url);
 
-        let webview = WebViewBuilder::new()
+        let mut builder = WebViewBuilder::new()
             .with_background_color(DARK_BG)
             .with_custom_protocol("brows".into(), move |_id, req| build_protocol_response(req, &st_proto, &p_proto))
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 if let Some(cmd) = req.body().strip_prefix(&secret_prefix) {
-                    let _ = p_ipc.send_event(UserEvent::Ipc(cmd.to_string()));
+                    if cmd == "shield:blocked" {
+                        let _ = p_ipc.send_event(UserEvent::TrackerBlocked);
+                    } else if let Some(json_payload) = cmd.strip_prefix("cosmetic:dom:") {
+                        if let Ok(msg) = serde_json::from_str::<DomScanMsg>(json_payload) {
+                            let _ = p_ipc.send_event(UserEvent::CosmeticDomScan {
+                                id: msg.id,
+                                url: msg.url,
+                                classes: msg.c,
+                                ids: msg.i,
+                            });
+                        }
+                    } else {
+                        let _ = p_ipc.send_event(UserEvent::Ipc(cmd.to_string()));
+                    }
                 }
             })
             .with_new_window_req_handler(move |popup_url, _features| {
                 if !popup_url.is_empty() && popup_url != "about:blank" {
                     let _ = p_popup.send_event(UserEvent::OpenPopupTab {
+                        opener_id: id,
                         url: popup_url,
                         private,
                     });
                 }
                 NewWindowResponse::Deny
             })
-            .with_url(url)
             .with_bounds(self.content_rect())
             .with_incognito(private)
             .with_devtools(cfg!(debug_assertions))
@@ -613,9 +567,15 @@ impl Browser {
                     return false;
                 }
                 true
-            })
-            .build_as_child(&self.window)?;
+            });
 
+        if is_internal_target {
+            builder = builder.with_url(url);
+        }
+
+        let webview = builder.build_as_child(&self.window)?;
+
+        // Attach WebView2 network & iframe adblock hooks BEFORE navigating external URLs
         engine::attach_chromium_hooks(
             id,
             &webview,
@@ -623,6 +583,10 @@ impl Browser {
             Arc::clone(&self.adblock_enabled),
             self.proxy.clone(),
         );
+
+        if !is_internal_target {
+            let _ = webview.load_url(url);
+        }
 
         self.tabs.push(Tab {
             id,
@@ -807,8 +771,34 @@ impl Browser {
                     self.sync_ui();
                 }
             }
-            UserEvent::OpenPopupTab { url, private } => {
+            UserEvent::OpenPopupTab { opener_id, url, private } => {
+                if self.settings.adblock_enabled {
+                    let opener_url = self
+                        .index(opener_id)
+                        .map(|i| self.tabs[i].url.as_str())
+                        .unwrap_or("");
+                    if self.blocker.should_block_popup(&url, opener_url) {
+                        self.unsaved_blocks += 1;
+                        self.settings.trackers_blocked += 1;
+                        self.flush_blocked_counter();
+                        self.sync_ui();
+                        return;
+                    }
+                }
                 let _ = self.new_tab(&url, private);
+            }
+            UserEvent::CosmeticDomScan { id, url, classes, ids } => {
+                if self.settings.adblock_enabled {
+                    if let Some(i) = self.index(id) {
+                        engine::inject_dom_cosmetic_filters(
+                            &self.tabs[i].webview,
+                            &self.blocker,
+                            &url,
+                            &classes,
+                            &ids,
+                        );
+                    }
+                }
             }
             UserEvent::HistoryState { id, can_go_back, can_go_forward } => {
                 if let Some(i) = self.index(id) {
@@ -820,10 +810,18 @@ impl Browser {
                 }
             }
             UserEvent::SettingsChanged => {
+                self.flush_blocked_counter();
                 if let Ok(g) = self.storage.lock() {
                     self.settings = g.load_settings();
                 }
-                self.adblock_enabled.store(self.settings.adblock_enabled, Ordering::Relaxed);
+                let enabled = self.settings.adblock_enabled;
+                self.adblock_enabled.store(enabled, Ordering::Relaxed);
+                for t in &self.tabs {
+                    engine::set_tab_shields_enabled(&t.webview, enabled);
+                    if enabled {
+                        engine::inject_cosmetic_filters(&t.webview, &self.blocker, &t.url);
+                    }
+                }
                 self.last_layout.set((0, 0, 0, 0));
                 self.layout();
                 self.sync_ui();
@@ -842,10 +840,10 @@ impl Browser {
                 let t = &mut self.tabs[i];
                 t.loading = started;
                 t.url = url;
+                if self.settings.adblock_enabled {
+                    engine::inject_cosmetic_filters(&t.webview, &self.blocker, &t.url);
+                }
                 if !started {
-                    if self.settings.adblock_enabled {
-                        engine::inject_cosmetic_filters(&t.webview, &self.blocker, &t.url);
-                    }
                     if !t.private && t.url.starts_with("http") && !omnibox::is_internal(&t.url) {
                         if let Ok(g) = self.storage.lock() {
                             let _ = g.add_history(&t.url, &t.title);
