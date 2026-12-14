@@ -189,7 +189,7 @@ $CheckScript = @"
 @echo off
 setlocal
 echo Checking Microsoft Edge WebView2 Runtime availability for Nuvora v$Version...
-"%~dp0Nuvora.exe" --check-webview2
+start "" /wait "%~dp0Nuvora.exe" --check-webview2
 if %ERRORLEVEL% EQU 0 (
     echo.
     echo [OK] Microsoft Edge WebView2 Runtime is installed. You can launch Nuvora.exe.
@@ -232,7 +232,8 @@ if (-not $SkipInstaller) {
         throw "Inno Setup Compiler (ISCC.exe) not found. Install Inno Setup 6 (e.g., 'winget install --id JRSoftware.InnoSetup') and re-run."
     }
     $IssPath = Join-Path $RepoRoot "installer\nuvora.iss"
-    & $IsccPath "/Q" "/DMyAppVersion=$Version" "/DOutputDir=$DistDir" "/DOutputFilename=Nuvora-Setup-x64" "/DRepoRoot=$RepoRoot" $IssPath
+    $NumericVersion = ($Version -split '[-+]')[0]
+    & $IsccPath "/Q" "/DMyAppVersion=$Version" "/DMyAppNumericVersion=$NumericVersion" "/DOutputDir=$DistDir" "/DOutputFilename=Nuvora-Setup-x64" "/DRepoRoot=$RepoRoot" $IssPath
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $InstallerCanonical)) {
         throw "Inno Setup compilation failed."
     }

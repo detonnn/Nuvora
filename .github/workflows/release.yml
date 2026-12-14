@@ -25,16 +25,20 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}".Trim()
-          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+          $ErrorActionPreference = "Stop"
+          Set-StrictMode -Version Latest
+
+          $rawRef = [string]"${{ github.ref_name }}"
+          $tag = $rawRef.Trim()
+          if ([string]::IsNullOrWhiteSpace($tag) -or $tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
             throw "Invalid semantic version tag '$tag'. Expected format like v1.0.0"
           }
-          $semver = $Matches[1]
+          $semver = ([string]$Matches[1]).Trim()
           $isPrerelease = if ($semver.Contains("-")) { "true" } else { "false" }
 
           # Synchronize Cargo.toml package version with the pushed release tag if needed
           $cargoPath = "Cargo.toml"
-          $cargoRaw = Get-Content -LiteralPath $cargoPath -Raw
+          $cargoRaw = [string](Get-Content -LiteralPath $cargoPath -Raw)
           $cargoUpdated = [regex]::Replace(
             $cargoRaw,
             '(?m)^(version\s*=\s*")[^"]+(")',
@@ -110,6 +114,9 @@ jobs:
         shell: pwsh
         run: |
           $targetBin = "target\x86_64-pc-windows-msvc\release\Nuvora.exe"
+          if (-not (Test-Path -LiteralPath $targetBin)) {
+            throw "Compiled release binary not found at '$targetBin'."
+          }
           $defaultBinDir = "target\release"
           New-Item -ItemType Directory -Path $defaultBinDir -Force | Out-Null
           Copy-Item -LiteralPath $targetBin -Destination (Join-Path $defaultBinDir "Nuvora.exe") -Force
@@ -122,44 +129,167 @@ jobs:
       - name: Verify packaged artifacts and checksums
         shell: pwsh
         run: |
-          $tag = "${{ steps.version.outputs.tag }}"
-          $ver = "${{ steps.version.outputs.semver }}"
-          $relDir = "dist\release"
+          $ErrorActionPreference = "Stop"
+          Set-StrictMode -Version Latest
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+          # 1. Extract expected version from the Git release tag
+          $rawTag = [string]"${{ github.ref_name }}"
+          if ([string]::IsNullOrWhiteSpace($rawTag)) {
+            $rawTag = [string]"${{ steps.version.outputs.tag }}"
+          }
+          $tag = $rawTag.Trim()
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw "[Verification Failed] Git release tag '$tag' is not a valid semantic version tag (expected format like v1.0.0)."
+          }
+          $expectedVersion = ([string]$Matches[1]).Trim()
+          Write-Host "==> Verifying Nuvora release artifacts for tag '$tag' (expected version: $expectedVersion)"
+
+          # 2. Verify Cargo package version against expected release tag version
+          $cargoTomlPath = "Cargo.toml"
+          if (-not (Test-Path -LiteralPath $cargoTomlPath)) {
+            throw "[Verification Failed] Cargo.toml not found at '$cargoTomlPath'."
+          }
+          $cargoTomlRaw = [string](Get-Content -LiteralPath $cargoTomlPath -Raw)
+          if ($cargoTomlRaw -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "[Verification Failed] Could not parse [package] version from Cargo.toml."
+          }
+          $cargoTomlVersion = ([string]$Matches[1]).Trim()
+          if ($cargoTomlVersion -ne $expectedVersion) {
+            throw "[Verification Failed] Cargo.toml package version '$cargoTomlVersion' does not match expected tag version '$expectedVersion'."
+          }
+
+          $cargoMetaLines = & cargo metadata --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0 -or -not $cargoMetaLines) {
+            throw "[Verification Failed] 'cargo metadata --no-deps' failed with exit code $LASTEXITCODE."
+          }
+          $cargoMeta = ($cargoMetaLines -join "`n") | ConvertFrom-Json
+          $nuvoraPkg = $cargoMeta.packages | Where-Object { $_.name -eq "nuvora" } | Select-Object -First 1
+          if (-not $nuvoraPkg) {
+            throw "[Verification Failed] Package 'nuvora' was not found in 'cargo metadata' output."
+          }
+          $cargoMetaVersion = ([string]$nuvoraPkg.version).Trim()
+          if ($cargoMetaVersion -ne $expectedVersion) {
+            throw "[Verification Failed] Cargo metadata version '$cargoMetaVersion' does not match expected tag version '$expectedVersion'."
+          }
+          Write-Host "  [OK] Cargo package version matches release tag: $cargoMetaVersion"
+
+          # 3. Validate release executable existence, file size, and embedded Win32 PE VersionInfo
+          #    (Avoids capturing stdout from a windows_subsystem = "windows" GUI executable)
+          $exePath = "target\release\Nuvora.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "[Verification Failed] Release executable is missing at '$exePath'."
+          }
+          $exeItem = Get-Item -LiteralPath $exePath
+          if ($exeItem.Length -lt 524288) {
+            throw "[Verification Failed] Release executable '$exePath' file size ($($exeItem.Length) bytes) is invalid (< 512 KB)."
+          }
+          $exeProductName = ([string]$exeItem.VersionInfo.ProductName).Trim()
+          $exeProductVer  = ([string]$exeItem.VersionInfo.ProductVersion).Trim()
+          if ($exeProductName -ne "Nuvora") {
+            throw "[Verification Failed] Executable PE ProductName is '$exeProductName' (expected 'Nuvora')."
+          }
+          if ($exeProductVer -ne $expectedVersion) {
+            throw "[Verification Failed] Executable PE ProductVersion is '$exeProductVer' (expected '$expectedVersion')."
+          }
+          Write-Host "  [OK] Release executable verified: $exePath ($($exeItem.Length) bytes, PE ProductVersion=$exeProductVer)"
+
+          # 4. Validate Windows Installer and Portable ZIP existence, sizes, metadata, and archive entries
+          $relDir    = "dist\release"
           $installer = Join-Path $relDir "Nuvora-Setup-x64-$tag.exe"
           $portable  = Join-Path $relDir "Nuvora-Portable-x64-$tag.zip"
           $sumsFile  = Join-Path $relDir "SHA256SUMS.txt"
 
-          foreach ($f in @($installer, $portable, $sumsFile)) {
-            if (-not (Test-Path -LiteralPath $f)) {
-              throw "Missing expected release artifact: $f"
+          if (-not (Test-Path -LiteralPath $installer)) {
+            throw "[Verification Failed] Windows installer is missing at '$installer'."
+          }
+          $installerItem = Get-Item -LiteralPath $installer
+          if ($installerItem.Length -lt 524288) {
+            throw "[Verification Failed] Windows installer '$installer' file size ($($installerItem.Length) bytes) is invalid (< 512 KB)."
+          }
+          $instProductVer = ([string]$installerItem.VersionInfo.ProductVersion).Trim()
+          if ($instProductVer -ne $expectedVersion) {
+            throw "[Verification Failed] Installer PE ProductVersion is '$instProductVer' (expected '$expectedVersion')."
+          }
+          Write-Host "  [OK] Windows installer verified: $installer ($($installerItem.Length) bytes, PE ProductVersion=$instProductVer)"
+
+          if (-not (Test-Path -LiteralPath $portable)) {
+            throw "[Verification Failed] Portable ZIP archive is missing at '$portable'."
+          }
+          $portableItem = Get-Item -LiteralPath $portable
+          if ($portableItem.Length -lt 524288) {
+            throw "[Verification Failed] Portable ZIP '$portable' file size ($($portableItem.Length) bytes) is invalid (< 512 KB)."
+          }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($portableItem.FullName)
+          try {
+            $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
+            foreach ($requiredEntry in @("Nuvora.exe", "README.txt", "LICENSE", "Check-WebView2.cmd")) {
+              $entry = $zip.Entries | Where-Object { $_.FullName -eq $requiredEntry } | Select-Object -First 1
+              if (-not $entry) {
+                throw "[Verification Failed] Portable ZIP '$portable' is missing required entry '$requiredEntry' (found: $($entryNames -join ', '))."
+              }
+              if ($entry.Length -le 0) {
+                throw "[Verification Failed] Portable ZIP entry '$requiredEntry' is empty (0 bytes)."
+              }
             }
-            if ((Get-Item -LiteralPath $f).Length -le 0) {
-              throw "Empty release artifact: $f"
-            }
+          } finally {
+            $zip.Dispose()
+          }
+          Write-Host "  [OK] Portable ZIP verified: $portable ($($portableItem.Length) bytes, required files intact)"
+
+          # 5. Validate SHA256SUMS.txt existence and cryptographically verify every checksum
+          if (-not (Test-Path -LiteralPath $sumsFile)) {
+            throw "[Verification Failed] Checksum manifest is missing at '$sumsFile'."
+          }
+          $sumsItem = Get-Item -LiteralPath $sumsFile
+          if ($sumsItem.Length -le 0) {
+            throw "[Verification Failed] Checksum manifest '$sumsFile' is empty (0 bytes)."
           }
 
-          $binVer = (& .\target\release\Nuvora.exe --version).Trim()
-          Write-Host "Verified binary version output: $binVer"
-          if ($binVer -ne "Nuvora $ver") {
-            throw "Unexpected binary version '$binVer' (expected 'Nuvora $ver')"
+          $recordedHashes = @{}
+          foreach ($rawLine in @(Get-Content -LiteralPath $sumsFile)) {
+            $line = ([string]$rawLine).Trim()
+            if ([string]::IsNullOrEmpty($line)) { continue }
+            if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+              throw "[Verification Failed] Malformed SHA-256 entry in '$sumsFile': '$line'"
+            }
+            $hashValue = ([string]$Matches[1]).ToLowerInvariant()
+            $fileName  = ([string]$Matches[2]).Trim()
+            $recordedHashes[$fileName] = $hashValue
           }
 
-          Write-Host "Generated SHA256SUMS.txt:"
-          Get-Content -LiteralPath $sumsFile
+          foreach ($assetPath in @($installer, $portable)) {
+            $assetName = Split-Path -Leaf $assetPath
+            if (-not $recordedHashes.ContainsKey($assetName)) {
+              throw "[Verification Failed] '$sumsFile' does not contain a checksum entry for '$assetName'."
+            }
+            $expectedHash = $recordedHashes[$assetName]
+            $actualHash = ([string](Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash).ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "[Verification Failed] SHA-256 checksum mismatch for '$assetName': SHA256SUMS.txt recorded '$expectedHash', actual file hash is '$actualHash'."
+            }
+            Write-Host "  [OK] SHA-256 verified for ${assetName}: $actualHash"
+          }
+
+          Write-Host "==> All release artifacts and SHA-256 checksums verified successfully!"
 
       - name: Publish GitHub Release and upload assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ steps.version.outputs.tag }}"
-          $relDir = "dist\release"
+          $ErrorActionPreference = "Stop"
+          Set-StrictMode -Version Latest
+
+          $rawTag   = [string]"${{ steps.version.outputs.tag }}"
+          $tag      = $rawTag.Trim()
+          $relDir   = "dist\release"
 
           $installer = Join-Path $relDir "Nuvora-Setup-x64-$tag.exe"
           $portable  = Join-Path $relDir "Nuvora-Portable-x64-$tag.zip"
           $sumsFile  = Join-Path $relDir "SHA256SUMS.txt"
-          $sumsText  = (Get-Content -LiteralPath $sumsFile -Raw).Trim()
+          $sumsRaw   = [string](Get-Content -LiteralPath $sumsFile -Raw)
+          $sumsText  = $sumsRaw.Trim()
 
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $notes = @(

@@ -5,7 +5,24 @@ mod browser;
 mod privacy;
 mod storage;
 
+use std::io::Write;
+
 const WEBVIEW2_DOWNLOAD_URL: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+/// Safely writes a line to stdout without panicking when running under the Windows
+/// GUI subsystem (`windows_subsystem = "windows"`) with no attached console or a closed pipe.
+fn safe_stdout_line(msg: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{msg}");
+    let _ = out.flush();
+}
+
+/// Safely writes a line to stderr without panicking on unattached or closed pipes.
+fn safe_stderr_line(msg: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{msg}");
+    let _ = err.flush();
+}
 
 fn detect_webview2_version() -> Result<String, String> {
     match wry::webview_version() {
@@ -69,24 +86,26 @@ fn show_fatal_error_dialog(err_msg: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("Nuvora {}", env!("CARGO_PKG_VERSION"));
+        safe_stdout_line(&format!("Nuvora {}", env!("CARGO_PKG_VERSION")));
         return;
     }
     if args.iter().any(|a| a == "--check-webview2") {
         match detect_webview2_version() {
             Ok(ver) => {
-                println!("WebView2 Runtime OK: {ver}");
+                safe_stdout_line(&format!("WebView2 Runtime OK: {ver}"));
                 return;
             }
             Err(err) => {
-                eprintln!("WebView2 Runtime MISSING: {err}");
+                safe_stderr_line(&format!("WebView2 Runtime MISSING: {err}"));
                 std::process::exit(1);
             }
         }
     }
 
     if let Err(err) = detect_webview2_version() {
-        eprintln!("fatal: Microsoft Edge WebView2 Runtime is not installed ({err})");
+        safe_stderr_line(&format!(
+            "fatal: Microsoft Edge WebView2 Runtime is not installed ({err})"
+        ));
         #[cfg(target_os = "windows")]
         if std::env::var("NUVORA_SMOKE_TEST").as_deref() != Ok("1") {
             show_missing_webview2_dialog();
@@ -96,7 +115,7 @@ fn main() {
 
     if let Err(e) = browser::run() {
         let msg = e.to_string();
-        eprintln!("fatal: {msg}");
+        safe_stderr_line(&format!("fatal: {msg}"));
         #[cfg(target_os = "windows")]
         if std::env::var("NUVORA_SMOKE_TEST").as_deref() != Ok("1") {
             show_fatal_error_dialog(&msg);
