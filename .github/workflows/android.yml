@@ -107,18 +107,81 @@ jobs:
         working-directory: android
         run: chmod +x ./gradlew
 
-      - name: Run Android Kotlin unit tests
+      - name: Run Android Kotlin unit tests (with retry for transient dependency 429)
         working-directory: android
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        shell: bash
+        run: |
+          set +e
+          for attempt in 1 2 3; do
+            echo "::group::Gradle testDebugUnitTest attempt $attempt"
+            ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-test.log
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ $status -eq 0 ]; then
+              exit 0
+            fi
+            # Retry only transient dependency/rate-limit infrastructure failures (not code/test/lint failures).
+            if grep -Eq "Received status code 429|Too Many Requests|Could not GET |Could not HEAD |Could not resolve all|Could not download |Read timed out|Connect timed out|Connection reset" /tmp/gradle-test.log; then
+              echo "Transient dependency resolution/network failure detected (attempt $attempt). Retrying after backoff..."
+              sleep $((attempt * 45))
+              continue
+            fi
+            echo "Non-transient Gradle failure (tests/lint/build/config). Not retrying."
+            exit $status
+          done
+          echo "Gradle failed after 3 attempts due to transient dependency resolution errors (e.g. Maven Central 429)."
+          exit 1
 
-      - name: Run Android Lint static analysis
+      - name: Run Android Lint static analysis (with retry for transient dependency 429)
         working-directory: android
-        run: ./gradlew :app:lint --no-daemon
+        shell: bash
+        run: |
+          set +e
+          for attempt in 1 2 3; do
+            echo "::group::Gradle lint attempt $attempt"
+            ./gradlew :app:lint --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-lint.log
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ $status -eq 0 ]; then
+              exit 0
+            fi
+            # Retry only transient dependency/rate-limit infrastructure failures (not lint failures).
+            if grep -Eq "Received status code 429|Too Many Requests|Could not GET |Could not HEAD |Could not resolve all|Could not download |Read timed out|Connect timed out|Connection reset" /tmp/gradle-lint.log; then
+              echo "Transient dependency resolution/network failure detected (attempt $attempt). Retrying after backoff..."
+              sleep $((attempt * 45))
+              continue
+            fi
+            echo "Non-transient Gradle failure (tests/lint/build/config). Not retrying."
+            exit $status
+          done
+          echo "Gradle failed after 3 attempts due to transient dependency resolution errors (e.g. Maven Central 429)."
+          exit 1
 
-      - name: Build Android Debug APK (CI artifact only)
+      - name: Build Android Debug APK (CI artifact only, with retry for transient dependency 429)
         if: steps.version.outputs.is_release != 'true'
         working-directory: android
-        run: ./gradlew :app:assembleDebug --no-daemon
+        shell: bash
+        run: |
+          set +e
+          for attempt in 1 2 3; do
+            echo "::group::Gradle assembleDebug attempt $attempt"
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-debug.log
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ $status -eq 0 ]; then
+              exit 0
+            fi
+            # Retry only transient dependency/rate-limit infrastructure failures (not build failures).
+            if grep -Eq "Received status code 429|Too Many Requests|Could not GET |Could not HEAD |Could not resolve all|Could not download |Read timed out|Connect timed out|Connection reset" /tmp/gradle-debug.log; then
+              echo "Transient dependency resolution/network failure detected (attempt $attempt). Retrying after backoff..."
+              sleep $((attempt * 45))
+              continue
+            fi
+            echo "Non-transient Gradle failure (tests/lint/build/config). Not retrying."
+            exit $status
+          done
+          echo "Gradle failed after 3 attempts due to transient dependency resolution errors (e.g. Maven Central 429)."
+          exit 1
 
       - name: Verify production signing secrets (release tags only)
         if: steps.version.outputs.is_release == 'true'
@@ -159,7 +222,7 @@ jobs:
           echo "NUVORA_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
           echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Build signed Android Release APK
+      - name: Build signed Android Release APK (with retry for transient dependency 429)
         if: steps.version.outputs.is_release == 'true'
         working-directory: android
         env:
@@ -168,7 +231,28 @@ jobs:
           NUVORA_KEY_PASSWORD: ${{ secrets.NUVORA_KEY_PASSWORD }}
           NUVORA_REQUIRE_PRODUCTION_SIGNING: "1"
           NUVORA_RELEASE_VERSION: ${{ steps.version.outputs.semver }}
-        run: ./gradlew :app:assembleRelease --no-daemon
+        shell: bash
+        run: |
+          set +e
+          for attempt in 1 2 3; do
+            echo "::group::Gradle assembleRelease attempt $attempt"
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-release.log
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ $status -eq 0 ]; then
+              exit 0
+            fi
+            # Retry only transient dependency/rate-limit infrastructure failures (not signing/build failures).
+            if grep -Eq "Received status code 429|Too Many Requests|Could not GET |Could not HEAD |Could not resolve all|Could not download |Read timed out|Connect timed out|Connection reset" /tmp/gradle-release.log; then
+              echo "Transient dependency resolution/network failure detected (attempt $attempt). Retrying after backoff..."
+              sleep $((attempt * 45))
+              continue
+            fi
+            echo "Non-transient Gradle failure (tests/lint/build/config/signing). Not retrying."
+            exit $status
+          done
+          echo "Gradle failed after 3 attempts due to transient dependency resolution errors (e.g. Maven Central 429)."
+          exit 1
 
       - name: Verify APK signature (apksigner)
         if: steps.version.outputs.is_release == 'true'
