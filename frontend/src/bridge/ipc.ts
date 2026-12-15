@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isAndroid } from '../platform';
 import type {
   AppSettings,
   BrowserState,
@@ -7,6 +8,7 @@ import type {
   TabInfo,
   UiCommand,
 } from '../types/browser';
+import { androidBrowser, subscribeAndroidState } from './androidBridge';
 
 declare global {
   interface Window {
@@ -76,14 +78,24 @@ export function useBrowserState(): BrowserState {
   const [state, setState] = useState<BrowserState>(INITIAL_STATE);
 
   useEffect(() => {
-    window.render = (incoming: BrowserState) => {
+    const applyState = (incoming: BrowserState) => {
       setState({
         ...INITIAL_STATE,
         ...incoming,
         settings: { ...DEFAULT_SETTINGS, ...(incoming.settings || {}) },
       });
     };
+
+    window.render = applyState;
+
+    if (isAndroid()) {
+      const unsub = subscribeAndroidState(applyState);
+      void androidBrowser.ready().then(applyState).catch(() => {});
+      return unsub;
+    }
+
     sendCommand({ type: 'Ready' });
+    return undefined;
   }, []);
 
   return state;
@@ -120,7 +132,22 @@ export function formatTabTitle(t: Pick<TabInfo, 'url' | 'title'>): string {
   if (t.url.startsWith('http://brows.internal/settings')) return 'Settings';
   if (t.url.startsWith('http://brows.internal/history')) return 'History';
   if (t.url.startsWith('http://brows.internal/bookmarks')) return 'Bookmarks';
+  if (t.url.startsWith('http://brows.internal/downloads')) return 'Downloads';
   return t.title || formatDisplayUrl(t.url) || 'New Tab';
+}
+
+export function extractDomainLabel(u?: string): string {
+  if (!u || isNewTabUrl(u)) return '';
+  if (u.startsWith('http://brows.internal/')) {
+    const page = u.slice('http://brows.internal/'.length).split('?')[0];
+    return `nuvora://${page}`;
+  }
+  try {
+    const host = new URL(u).hostname;
+    return host.replace(/^www\./i, '') || u;
+  } catch {
+    return u;
+  }
 }
 
 export function getFaviconUrl(u?: string): string | null {

@@ -3,13 +3,12 @@
 //! - Matching Bookmarks & Distinct Browsing History from SQLite
 //! - Curated Popular Website quick-completions
 //! - Non-blocking live search keyword suggestions (Google / DuckDuckGo autocomplete)
-use crate::browser::{omnibox, UserEvent};
+use crate::browser::omnibox;
 use crate::storage::{AppSettings, Storage};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tao::event_loop::EventLoopProxy;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SuggestionItem {
@@ -41,12 +40,14 @@ impl SuggestCache {
             .and_then(|g| g.get(key).cloned())
     }
 
-    pub fn spawn_live_fetch(
+    pub fn spawn_live_fetch<F>(
         self: &Arc<Self>,
         raw_query: &str,
         engine: &str,
-        proxy: EventLoopProxy<UserEvent>,
-    ) {
+        on_ready: F,
+    ) where
+        F: FnOnce(String) + Send + 'static,
+    {
         let q = raw_query.trim().to_string();
         let key = q.to_ascii_lowercase();
         if key.chars().count() < 2 || key.contains("://") {
@@ -74,7 +75,7 @@ impl SuggestCache {
             if let Ok(mut inf) = cache.inflight.lock() {
                 inf.remove(&key);
             }
-            let _ = proxy.send_event(UserEvent::LiveSuggestionsReady(q));
+            on_ready(q);
         });
     }
 }

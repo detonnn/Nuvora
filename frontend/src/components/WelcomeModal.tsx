@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { nuvoraApi } from '../bridge/api';
+import { isAndroid } from '../platform';
 import type { DetectedBrowser, ImportResult } from '../types/browser';
 import { CloseIcon, DownloadIcon, GlobeIcon, ShieldIcon } from './Icons';
 
@@ -8,19 +10,24 @@ interface WelcomeModalProps {
 }
 
 export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) => {
+  const mobile = isAndroid();
   const [browsers, setBrowsers] = useState<DetectedBrowser[]>([]);
   const [selectedBrowser, setSelectedBrowser] = useState<string>('');
   const [includeHistory, setIncludeHistory] = useState<boolean>(true);
-  const [loadingDetect, setLoadingDetect] = useState<boolean>(true);
+  const [loadingDetect, setLoadingDetect] = useState<boolean>(!mobile);
   const [importing, setImporting] = useState<boolean>(false);
   const [defaultDone, setDefaultDone] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/import/detect')
-      .then((r) => r.json())
-      .then((list: DetectedBrowser[]) => {
+    if (mobile) {
+      setLoadingDetect(false);
+      return;
+    }
+    nuvoraApi
+      .detectInstalledBrowsers()
+      .then((list) => {
         setBrowsers(list || []);
         if (list && list.length > 0) {
           const withBm = list.find((b) => b.bookmarks_count > 0) || list[0];
@@ -29,24 +36,24 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
       })
       .catch(() => {})
       .finally(() => setLoadingDetect(false));
-  }, []);
+  }, [mobile]);
 
   const handleSetDefaultBrowser = async () => {
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/system/default-browser', { method: 'POST' }).then((r) =>
-        r.json()
-      );
+      const res = await nuvoraApi.requestDefaultBrowser();
       if (res.ok) {
         setDefaultDone(true);
         setStatusMsg(
-          'Windows Default Apps opened — click "Set default" next to Nuvora to finish.'
+          mobile
+            ? 'Select Nuvora in the Android Default Browser dialog to finish.'
+            : 'Windows Default Apps opened — click "Set default" next to Nuvora to finish.'
         );
       } else {
-        setErrorMsg(res.error || 'Could not open Windows Default Apps settings.');
+        setErrorMsg(res.error || 'Could not open Default Apps settings.');
       }
     } catch {
-      setErrorMsg('Could not open Windows Default Apps settings.');
+      setErrorMsg('Could not open Default Apps settings.');
     }
   };
 
@@ -56,15 +63,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const res: ImportResult = await fetch('/api/import/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          browser_id: selectedBrowser,
-          import_history: includeHistory,
-        }),
-      }).then((r) => r.json());
-
+      const res: ImportResult = await nuvoraApi.runBrowserImport(selectedBrowser, includeHistory);
       if (res.ok) {
         const bm = res.bookmarks_imported || 0;
         const hi = res.history_imported || 0;
@@ -91,12 +90,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
     setStatusMsg(null);
     try {
       const text = await file.text();
-      const res: ImportResult = await fetch('/api/import/html', {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/html; charset=utf-8' },
-        body: text,
-      }).then((r) => r.json());
-
+      const res: ImportResult = await nuvoraApi.importBookmarksHtml(text);
       if (res.ok) {
         const bm = res.bookmarks_imported || 0;
         setStatusMsg(`Imported ${bm} bookmark${bm === 1 ? '' : 's'} from ${file.name}.`);
@@ -126,7 +120,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
               <p className="text-[12.5px] text-[#9ea4b3] mt-0.5">
                 {mode === 'first-run'
                   ? 'Explore Beyond — fast, private browsing ready in seconds.'
-                  : 'Bring your saved bookmarks and recent browsing history into Nuvora.'}
+                  : 'Bring your saved bookmarks into Nuvora.'}
               </p>
             </div>
           </div>
@@ -160,7 +154,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
 
               <button
                 type="button"
-                onClick={handleSetDefaultBrowser}
+                onClick={() => void handleSetDefaultBrowser()}
                 className={`h-9 px-3.5 rounded-lg text-[12.5px] font-semibold shrink-0 transition-colors ${
                   defaultDone
                     ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
@@ -182,7 +176,9 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
                   Import from your previous browser
                 </div>
                 <div className="text-[12px] text-[#949aa8] mt-0.5">
-                  Copy bookmarks &amp; recent sites without affecting your old browser.
+                  {mobile
+                    ? 'Select a standard bookmarks.html export file from Chrome, Firefox, or Brave.'
+                    : 'Copy bookmarks & recent sites without affecting your old browser.'}
                 </div>
               </div>
             </div>
@@ -210,7 +206,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
                   <button
                     type="button"
                     disabled={importing || !selectedBrowser}
-                    onClick={handleImportSelected}
+                    onClick={() => void handleImportSelected()}
                     className="h-9 px-4 rounded-lg bg-white/10 hover:bg-white/16 border border-white/14 text-white font-medium text-[12.5px] disabled:opacity-50 transition-colors shrink-0"
                   >
                     {importing ? 'Importing...' : 'Import Now'}
@@ -234,23 +230,23 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({ mode, onComplete }) 
                       type="file"
                       accept=".html,.htm"
                       hidden
-                      onChange={handleHtmlUpload}
+                      onChange={(e) => void handleHtmlUpload(e)}
                     />
                   </label>
                 </div>
               </div>
             ) : (
-              <div className="flex items-center justify-between pt-1">
+              <div className="flex items-center justify-between gap-3 pt-1">
                 <span className="text-[12px] text-[#8d93a2]">
-                  Have a bookmarks.html export from Firefox or another browser?
+                  Have a bookmarks.html export from another browser?
                 </span>
-                <label className="h-8 px-3.5 rounded-lg bg-white/10 hover:bg-white/16 border border-white/14 text-white font-medium text-[12px] inline-flex items-center cursor-pointer transition-colors">
-                  Import HTML File
+                <label className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/16 border border-white/14 text-white font-medium text-[12px] inline-flex items-center cursor-pointer transition-colors shrink-0">
+                  {importing ? 'Importing...' : 'Choose HTML File'}
                   <input
                     type="file"
-                    accept=".html,.htm"
+                    accept=".html,.htm,text/html"
                     hidden
-                    onChange={handleHtmlUpload}
+                    onChange={(e) => void handleHtmlUpload(e)}
                   />
                 </label>
               </div>

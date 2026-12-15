@@ -91,3 +91,18 @@ export const UserIcon = (p: IconProps) => (
 export const ContrastIcon = (p: IconProps) => (
   <svg {...base} {...p}><circle cx="12" cy="12" r="9" /><path d="M12 3v18" /></svg>
 );
+export const EditIcon = (p: IconProps) => (
+  <svg {...base} {...p}><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>
+);
+export const ShareIcon = (p: IconProps) => (
+  <svg {...base} {...p}><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><line x1="8.59" y1="13.51" x2="15.42" y2="17.49" /><line x1="15.41" y1="6.51" x2="8.59" y2="10.49" /></svg>
+);
+export const CopyIcon = (p: IconProps) => (
+  <svg {...base} {...p}><rect x="9" y="9" width="13" height="13" rx="2" ry="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
+);
+export const CheckIcon = (p: IconProps) => (
+  <svg {...base} {...p}><polyline points="20 6 9 17 4 12" /></svg>
+);
+export const MoreVerticalIcon = (p: IconProps) => (
+  <svg {...base} {...p}><circle cx="12" cy="5" r="1.3" fill="currentColor" /><circle cx="12" cy="12" r="1.3" fill="currentColor" /><circle cx="12" cy="19" r="1.3" fill="currentColor" /></svg>
+);

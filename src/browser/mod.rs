@@ -257,6 +257,21 @@ fn build_protocol_response(
             }
             json_resp(json!({"ok": true}))
         }
+        ("POST", "/api/bookmarks/update") => {
+            #[derive(Deserialize)]
+            struct BmUpd {
+                id: i64,
+                title: String,
+                url: String,
+            }
+            if let Ok(b) = serde_json::from_slice::<BmUpd>(req.body()) {
+                if let Ok(g) = storage.lock() {
+                    g.update_bookmark(b.id, &b.title, &b.url);
+                }
+                let _ = proxy.send_event(UserEvent::SettingsChanged);
+            }
+            json_resp(json!({"ok": true}))
+        }
         ("GET", "/api/suggest") => {
             let raw_q = req
                 .uri()
@@ -276,7 +291,10 @@ fn build_protocol_response(
                     (list, eng)
                 })
                 .unwrap_or_else(|_| (Vec::new(), "google".to_string()));
-            suggest_cache.spawn_live_fetch(&raw_q, &engine, proxy.clone());
+            let p_live = proxy.clone();
+            suggest_cache.spawn_live_fetch(&raw_q, &engine, move |ready_q| {
+                let _ = p_live.send_event(UserEvent::LiveSuggestionsReady(ready_q));
+            });
             json_resp(serde_json::to_value(items).unwrap_or_default())
         }
         ("GET", "/api/import/detect") => {
@@ -930,10 +948,13 @@ impl Browser {
 
         let is_priv = self.tabs.get(self.active).map_or(false, |t| t.private);
         if !is_priv && self.settings.autocomplete {
+            let p_live = self.proxy.clone();
             self.suggest_cache.spawn_live_fetch(
                 &query,
                 &self.settings.search_engine,
-                self.proxy.clone(),
+                move |ready_q| {
+                    let _ = p_live.send_event(UserEvent::LiveSuggestionsReady(ready_q));
+                },
             );
         }
     }

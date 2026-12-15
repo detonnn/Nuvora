@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="Theme.Nuvora" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/nv_accent</item>
+        <item name="colorPrimaryDark">@color/nv_strip</item>
+        <item name="colorAccent">@color/nv_accent</item>
+        <item name="android:windowBackground">@color/nv_bg</item>
+        <item name="android:statusBarColor">@color/nv_strip</item>
+        <item name="android:navigationBarColor">@color/nv_bar</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">false</item>
+    </style>
+</resources>

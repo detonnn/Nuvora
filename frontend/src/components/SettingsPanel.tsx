@@ -1,11 +1,22 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import type { AppSettings, BookmarkItem, HistoryItem } from '../types/browser';
+import { nuvoraApi } from '../bridge/api';
 import { DEFAULT_SETTINGS, getFaviconUrl } from '../bridge/ipc';
+import { isAndroid } from '../platform';
+import type {
+  AppSettings,
+  BookmarkItem,
+  BrowserVersionInfo,
+  DownloadItem,
+  HistoryItem,
+} from '../types/browser';
 import {
   BookmarkIcon,
   ClockIcon,
   CloseIcon,
   ContrastIcon,
+  DownloadIcon,
+  EditIcon,
+  ReloadIcon,
   SearchIcon,
   ShieldIcon,
   UserIcon,
@@ -13,67 +24,121 @@ import {
 } from './Icons';
 import { WelcomeModal } from './WelcomeModal';
 
-type SectionId = 'started' | 'appearance' | 'tabs' | 'privacy' | 'history' | 'bookmarks';
+export type SectionId =
+  | 'started'
+  | 'appearance'
+  | 'tabs'
+  | 'privacy'
+  | 'history'
+  | 'bookmarks'
+  | 'downloads';
 
 export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
   initialSection = 'started',
 }) => {
+  const mobile = isAndroid();
   const [activeTab, setActiveTab] = useState<SectionId>(initialSection);
   const [cfg, setCfg] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [search, setSearch] = useState('');
+
+  // History state (with search)
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historySearch, setHistorySearch] = useState('');
+
+  // Bookmarks state (with Add + Edit + Remove)
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [bmTitle, setBmTitle] = useState('');
   const [bmUrl, setBmUrl] = useState('');
+  const [editingBmId, setEditingBmId] = useState<number | null>(null);
+  const [editBmTitle, setEditBmTitle] = useState('');
+  const [editBmUrl, setEditBmUrl] = useState('');
+
+  // Downloads state (Android)
+  const [downloads, setDownloads] = useState<DownloadItem[]>([]);
+  const [manualDownloadUrl, setManualDownloadUrl] = useState('');
+
+  // Browser version metadata
+  const [versionInfo, setVersionInfo] = useState<BrowserVersionInfo | null>(null);
+
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    window.setTimeout(() => setToastMsg((cur) => (cur === msg ? null : cur)), 1500);
+    window.setTimeout(() => setToastMsg((cur) => (cur === msg ? null : cur)), 1700);
   };
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (q = '') => {
     try {
-      const list: HistoryItem[] = await fetch('/api/history').then((r) => r.json());
+      const list = await nuvoraApi.getHistory(q);
       setHistory(list);
     } catch {}
   }, []);
 
   const loadBookmarks = useCallback(async () => {
     try {
-      const list: BookmarkItem[] = await fetch('/api/bookmarks').then((r) => r.json());
+      const list = await nuvoraApi.getBookmarks();
       setBookmarks(list);
     } catch {}
   }, []);
 
+  const loadDownloads = useCallback(async () => {
+    if (!mobile) return;
+    try {
+      const list = await nuvoraApi.getDownloads();
+      setDownloads(list);
+    } catch {}
+  }, [mobile]);
+
   useEffect(() => {
-    fetch('/api/settings')
-      .then((r) => r.json())
-      .then((d: AppSettings) => setCfg({ ...DEFAULT_SETTINGS, ...d }))
+    setActiveTab(initialSection);
+  }, [initialSection]);
+
+  useEffect(() => {
+    nuvoraApi
+      .getSettings()
+      .then((d) => setCfg(d))
+      .catch(() => {});
+    nuvoraApi
+      .getBrowserVersion()
+      .then((v) => setVersionInfo(v))
       .catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'history') loadHistory();
-    if (activeTab === 'bookmarks') loadBookmarks();
-  }, [activeTab, loadHistory, loadBookmarks]);
+    if (activeTab === 'history') void loadHistory(historySearch);
+    if (activeTab === 'bookmarks') void loadBookmarks();
+    if (activeTab === 'downloads') void loadDownloads();
+  }, [activeTab, historySearch, loadHistory, loadBookmarks, loadDownloads]);
+
+  // Automatically poll live download progress while any download is active
+  useEffect(() => {
+    if (!mobile || activeTab !== 'downloads') return undefined;
+    const hasActive = downloads.some((d) => d.status === 'running' || d.status === 'pending');
+    if (!hasActive) return undefined;
+    const id = window.setInterval(() => {
+      void loadDownloads();
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [mobile, activeTab, downloads, loadDownloads]);
 
   const updateCfg = async (patch: Partial<AppSettings>) => {
     const next = { ...cfg, ...patch };
     setCfg(next);
-    await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
-    });
+    await nuvoraApi.saveSettings(next);
     showToast('Settings updated');
   };
 
   const clearAllHistory = async () => {
-    await fetch('/api/history/clear', { method: 'POST' });
+    await nuvoraApi.clearHistory();
     showToast('Browsing history cleared');
-    loadHistory();
+    void loadHistory(historySearch);
+  };
+
+  const clearAllBrowsingData = async () => {
+    await nuvoraApi.clearBrowsingData({ history: true, cookies: true, cache: true });
+    showToast('Cleared history, cookies & cached site data');
+    void loadHistory(historySearch);
   };
 
   const handleAddBookmark = async (e: React.FormEvent) => {
@@ -82,104 +147,227 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
     let url = bmUrl.trim();
     if (!title || !url) return;
     if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-    await fetch('/api/bookmarks/add', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, url }),
-    });
+    await nuvoraApi.addBookmark(url, title);
     setBmTitle('');
     setBmUrl('');
-    showToast('Bookmark added');
-    loadBookmarks();
+    showToast('Bookmark saved');
+    void loadBookmarks();
+  };
+
+  const startEditBookmark = (b: BookmarkItem) => {
+    setEditingBmId(b.id);
+    setEditBmTitle(b.title);
+    setEditBmUrl(b.url);
+  };
+
+  const handleSaveEditBookmark = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (editingBmId === null) return;
+    let url = editBmUrl.trim();
+    const title = editBmTitle.trim();
+    if (!url) return;
+    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    await nuvoraApi.updateBookmark(editingBmId, title || url, url);
+    setEditingBmId(null);
+    showToast('Bookmark updated');
+    void loadBookmarks();
+  };
+
+  const handleManualDownload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const url = manualDownloadUrl.trim();
+    if (!url) return;
+    try {
+      await nuvoraApi.requestDownload(url);
+      setManualDownloadUrl('');
+      showToast('Download started');
+      void loadDownloads();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Download failed');
+    }
+  };
+
+  const openTargetUrl = (e: React.MouseEvent, url: string) => {
+    if (mobile) {
+      e.preventDefault();
+      nuvoraApi.navigateToUrl(url);
+    }
   };
 
   const q = search.trim().toLowerCase();
   const matchesQuery = (text: string) => !q || text.toLowerCase().includes(q);
-  const showSec = (sec: SectionId) => (q ? sec !== 'history' && sec !== 'bookmarks' : activeTab === sec);
+  const showSec = (sec: SectionId) => {
+    if (mobile && sec === 'tabs') return false;
+    if (!mobile && sec === 'downloads') return false;
+    if (q) {
+      return sec !== 'history' && sec !== 'bookmarks' && sec !== 'downloads';
+    }
+    return activeTab === sec;
+  };
 
   const pageTitle =
-    activeTab === 'history' ? 'History' : activeTab === 'bookmarks' ? 'Bookmarks' : 'Settings';
+    activeTab === 'history'
+      ? 'History'
+      : activeTab === 'bookmarks'
+      ? 'Bookmarks'
+      : activeTab === 'downloads'
+      ? 'Downloads'
+      : 'Settings';
 
   return (
-    <div className="min-h-screen bg-[#0e0f12] text-[#e4e6eb] text-[13.5px]">
-      <header className="sticky top-0 z-10 h-14 bg-[#121318] border-b border-[#22252e] flex items-center justify-between px-7">
-        <div className="flex items-center gap-2.5 text-[16px] font-semibold text-[#f3f4f6]">
-          <img src="/logo.png" alt="Nuvora" className="w-[22px] h-[22px]" />
-          <span>{pageTitle}</span>
+    <div className="min-h-full bg-[#0e0f12] text-[#e4e6eb] text-[13.5px]">
+      {/* Header */}
+      <header
+        className={`sticky top-0 z-10 bg-[#121318] border-b border-[#22252e] ${
+          mobile
+            ? 'px-4 py-2.5 flex flex-col gap-2.5'
+            : 'h-14 flex items-center justify-between px-7'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-[16px] font-semibold text-[#f3f4f6]">
+            <img src="/logo.png" alt="Nuvora" className="w-[22px] h-[22px]" />
+            <span>{pageTitle}</span>
+          </div>
+
+          <div
+            className={`${
+              mobile ? 'flex-1 max-w-[220px] h-8 px-3' : 'w-[340px] h-9 px-3.5'
+            } rounded-full bg-[#1a1c23] border border-[#2c303b] focus-within:border-[#a5b4fc] flex items-center gap-2 transition-colors`}
+          >
+            <SearchIcon className="w-[14px] h-[14px] text-[#8b919e] shrink-0" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search settings"
+              autoComplete="off"
+              className="flex-1 bg-transparent border-0 outline-none text-[#f3f4f6] text-[12.5px] min-w-0"
+            />
+          </div>
         </div>
 
-        <div className="w-[340px] h-9 rounded-full bg-[#1a1c23] border border-[#2c303b] focus-within:border-[#a5b4fc] flex items-center px-3.5 gap-2.5 transition-colors">
-          <SearchIcon className="w-[15px] h-[15px] text-[#8b919e] shrink-0" />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search settings"
-            autoComplete="off"
-            className="flex-1 bg-transparent border-0 outline-none text-[#f3f4f6] text-[13px]"
-          />
-        </div>
+        {/* Mobile Horizontal Section Switcher */}
+        {mobile && (
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            <MobilePill
+              active={activeTab === 'started'}
+              label="General"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('started');
+              }}
+            />
+            <MobilePill
+              active={activeTab === 'appearance'}
+              label="Appearance"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('appearance');
+              }}
+            />
+            <MobilePill
+              active={activeTab === 'privacy'}
+              label="Shields & Privacy"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('privacy');
+              }}
+            />
+            <MobilePill
+              active={activeTab === 'bookmarks'}
+              label="Bookmarks"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('bookmarks');
+              }}
+            />
+            <MobilePill
+              active={activeTab === 'history'}
+              label="History"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('history');
+              }}
+            />
+            <MobilePill
+              active={activeTab === 'downloads'}
+              label="Downloads"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('downloads');
+              }}
+            />
+          </div>
+        )}
       </header>
 
-      <div className="flex max-w-[1060px] mx-auto px-5 pt-6 pb-16 gap-9">
-        <aside className="w-[220px] shrink-0 sticky top-20 self-start flex flex-col gap-1 select-none">
-          <NavBtn
-            active={activeTab === 'started'}
-            icon={<UserIcon className="w-4 h-4" />}
-            label="Get started"
-            onClick={() => {
-              setSearch('');
-              setActiveTab('started');
-            }}
-          />
-          <NavBtn
-            active={activeTab === 'appearance'}
-            icon={<ContrastIcon className="w-4 h-4" />}
-            label="Appearance"
-            onClick={() => {
-              setSearch('');
-              setActiveTab('appearance');
-            }}
-          />
-          <NavBtn
-            active={activeTab === 'tabs'}
-            icon={<WindowCardIcon className="w-4 h-4" />}
-            label="Tabs"
-            onClick={() => {
-              setSearch('');
-              setActiveTab('tabs');
-            }}
-          />
-          <NavBtn
-            active={activeTab === 'privacy'}
-            icon={<ShieldIcon className="w-4 h-4" />}
-            label="Shields & Privacy"
-            onClick={() => {
-              setSearch('');
-              setActiveTab('privacy');
-            }}
-          />
-          <div className="h-px bg-[#22252e] my-2 mx-1.5" />
-          <NavBtn
-            active={activeTab === 'history'}
-            icon={<ClockIcon className="w-4 h-4" />}
-            label="History"
-            onClick={() => {
-              setSearch('');
-              setActiveTab('history');
-            }}
-          />
-          <NavBtn
-            active={activeTab === 'bookmarks'}
-            icon={<BookmarkIcon className="w-4 h-4" />}
-            label="Bookmarks"
-            onClick={() => {
-              setSearch('');
-              setActiveTab('bookmarks');
-            }}
-          />
-        </aside>
+      <div
+        className={`max-w-[1060px] mx-auto ${
+          mobile ? 'px-3.5 pt-4 pb-10 flex flex-col gap-5' : 'flex px-5 pt-6 pb-16 gap-9'
+        }`}
+      >
+        {/* Desktop Sidebar Navigation */}
+        {!mobile && (
+          <aside className="w-[220px] shrink-0 sticky top-20 self-start flex flex-col gap-1 select-none">
+            <NavBtn
+              active={activeTab === 'started'}
+              icon={<UserIcon className="w-4 h-4" />}
+              label="Get started"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('started');
+              }}
+            />
+            <NavBtn
+              active={activeTab === 'appearance'}
+              icon={<ContrastIcon className="w-4 h-4" />}
+              label="Appearance"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('appearance');
+              }}
+            />
+            <NavBtn
+              active={activeTab === 'tabs'}
+              icon={<WindowCardIcon className="w-4 h-4" />}
+              label="Tabs"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('tabs');
+              }}
+            />
+            <NavBtn
+              active={activeTab === 'privacy'}
+              icon={<ShieldIcon className="w-4 h-4" />}
+              label="Shields & Privacy"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('privacy');
+              }}
+            />
+            <div className="h-px bg-[#22252e] my-2 mx-1.5" />
+            <NavBtn
+              active={activeTab === 'history'}
+              icon={<ClockIcon className="w-4 h-4" />}
+              label="History"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('history');
+              }}
+            />
+            <NavBtn
+              active={activeTab === 'bookmarks'}
+              icon={<BookmarkIcon className="w-4 h-4" />}
+              label="Bookmarks"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('bookmarks');
+              }}
+            />
+          </aside>
+        )}
 
-        <main className="flex-1 max-w-[680px] flex flex-col gap-7">
+        <main className={`flex-1 ${mobile ? 'w-full' : 'max-w-[680px]'} flex flex-col gap-6`}>
           {showSec('started') && (
             <section className="flex flex-col gap-3">
               <SectionTitle>Get started</SectionTitle>
@@ -192,9 +380,9 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                     <input
                       value={cfg.profile_name}
                       onChange={(e) => setCfg({ ...cfg, profile_name: e.target.value })}
-                      onBlur={() => updateCfg({ profile_name: cfg.profile_name })}
+                      onBlur={() => void updateCfg({ profile_name: cfg.profile_name })}
                       placeholder="Profile name"
-                      className="h-9 w-[215px] rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
+                      className="h-9 w-[170px] sm:w-[215px] rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
                     />
                   </Row>
                 )}
@@ -202,18 +390,22 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                 {matchesQuery('Default browser make nuvora main') && (
                   <Row
                     label="Default browser"
-                    sub="Register Nuvora and open Windows Default Apps to make Nuvora your main browser"
+                    sub={
+                      mobile
+                        ? 'Use Android Default Apps role prompt to make Nuvora your default web browser'
+                        : 'Register Nuvora and open Windows Default Apps to make Nuvora your main browser'
+                    }
                   >
                     <button
                       type="button"
                       onClick={async () => {
-                        const r = await fetch('/api/system/default-browser', { method: 'POST' }).then((x) =>
-                          x.json()
-                        );
+                        const r = await nuvoraApi.requestDefaultBrowser();
                         showToast(
                           r.ok
-                            ? 'Opened Windows Default Apps — select Nuvora'
-                            : 'Could not open Windows Default Apps'
+                            ? mobile
+                              ? 'Choose Nuvora in the Android Default Browser prompt'
+                              : 'Opened Windows Default Apps — select Nuvora'
+                            : 'Could not open Default Browser settings'
                         );
                       }}
                       className="h-[34px] px-4 rounded-full bg-[#a5b4fc] hover:bg-[#b8c4fd] text-[#12141b] font-semibold text-[12.5px] transition-colors shrink-0"
@@ -225,8 +417,12 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
 
                 {matchesQuery('Import bookmarks and settings history chrome edge brave html') && (
                   <Row
-                    label="Import bookmarks and browsing data"
-                    sub="Import bookmarks & history from Chrome, Edge, Brave, or an HTML file"
+                    label="Import bookmarks"
+                    sub={
+                      mobile
+                        ? 'Import saved bookmarks from a standard bookmarks.html file'
+                        : 'Import bookmarks & history from Chrome, Edge, Brave, or an HTML file'
+                    }
                   >
                     <button
                       type="button"
@@ -239,7 +435,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                 )}
 
                 {matchesQuery('On startup new tab continue specific pages') && (
-                  <div className="flex flex-col gap-3 px-4.5 py-3.5 border-b border-[#22252f] last:border-b-0">
+                  <div className="flex flex-col gap-3 px-4 py-3.5 border-b border-[#22252f] last:border-b-0">
                     <div className="text-[13.5px] text-[#e6e8ed]">On startup</div>
                     <div className="flex flex-col gap-2.5 pl-1">
                       {(
@@ -249,12 +445,15 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                           ['custom', 'Open a specific page or set of pages'],
                         ] as const
                       ).map(([val, lbl]) => (
-                        <label key={val} className="flex items-center gap-3 cursor-pointer text-[13px] text-[#dcdfe6]">
+                        <label
+                          key={val}
+                          className="flex items-center gap-3 cursor-pointer text-[13px] text-[#dcdfe6]"
+                        >
                           <input
                             type="radio"
                             name="startup_mode"
                             checked={cfg.startup_mode === val}
-                            onChange={() => updateCfg({ startup_mode: val })}
+                            onChange={() => void updateCfg({ startup_mode: val })}
                             className="accent-[#a5b4fc] w-4 h-4 cursor-pointer"
                           />
                           <span>{lbl}</span>
@@ -266,7 +465,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                         <input
                           value={cfg.startup_urls}
                           onChange={(e) => setCfg({ ...cfg, startup_urls: e.target.value })}
-                          onBlur={() => updateCfg({ startup_urls: cfg.startup_urls })}
+                          onBlur={() => void updateCfg({ startup_urls: cfg.startup_urls })}
                           placeholder="https://www.google.com, https://github.com"
                           className="h-9 w-full rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
                         />
@@ -282,7 +481,9 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   <Row label="New tab page shows">
                     <Select
                       value={cfg.newtab_shows}
-                      onChange={(v) => updateCfg({ newtab_shows: v as AppSettings['newtab_shows'] })}
+                      onChange={(v) =>
+                        void updateCfg({ newtab_shows: v as AppSettings['newtab_shows'] })
+                      }
                       options={[
                         ['dashboard', 'Dashboard'],
                         ['blank', 'Blank page'],
@@ -297,7 +498,8 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   >
                     <a
                       href="http://brows.internal/newtab"
-                      className="h-[34px] px-4 rounded-full border border-[#363a47] bg-[#1e2029] hover:bg-[#272a35] text-[#e4e6eb] text-[12.5px] font-medium inline-flex items-center no-underline transition-colors"
+                      onClick={(e) => openTargetUrl(e, 'http://brows.internal/newtab')}
+                      className="h-[34px] px-4 rounded-full border border-[#363a47] bg-[#1e2029] hover:bg-[#272a35] text-[#e4e6eb] text-[12.5px] font-medium inline-flex items-center no-underline transition-colors shrink-0"
                     >
                       Open New Tab
                     </a>
@@ -305,12 +507,14 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                 )}
                 {matchesQuery('Search engine address bar google duckduckgo brave bing') && (
                   <Row
-                    label="Search engine used in the address bar"
-                    sub="Applies to both the top omnibox and the New Tab search bar"
+                    label="Search engine"
+                    sub="Applies to the address bar omnibox and New Tab search"
                   >
                     <Select
                       value={cfg.search_engine}
-                      onChange={(v) => updateCfg({ search_engine: v as AppSettings['search_engine'] })}
+                      onChange={(v) =>
+                        void updateCfg({ search_engine: v as AppSettings['search_engine'] })
+                      }
                       options={[
                         ['google', 'Google'],
                         ['duckduckgo', 'DuckDuckGo'],
@@ -321,6 +525,12 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   </Row>
                 )}
               </Card>
+
+              {versionInfo && (
+                <div className="px-2 pt-1 text-[11.5px] text-[#7f8594]">
+                  Nuvora v{versionInfo.versionName} ({versionInfo.platform === 'android' ? 'Android Mobile' : 'Windows Desktop'}) &mdash; Explore Beyond.
+                </div>
+              )}
             </section>
           )}
 
@@ -332,7 +542,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   <Row label="Theme">
                     <Select
                       value={cfg.theme}
-                      onChange={(v) => updateCfg({ theme: v as AppSettings['theme'] })}
+                      onChange={(v) => void updateCfg({ theme: v as AppSettings['theme'] })}
                       options={[
                         ['dark', 'Dark'],
                         ['midnight', 'Midnight OLED'],
@@ -341,11 +551,13 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                     />
                   </Row>
                 )}
-                {matchesQuery('Bookmarks bar always never new tab') && (
+                {!mobile && matchesQuery('Bookmarks bar always never new tab') && (
                   <Row label="Bookmarks bar">
                     <Select
                       value={cfg.bookmarks_bar}
-                      onChange={(v) => updateCfg({ bookmarks_bar: v as AppSettings['bookmarks_bar'] })}
+                      onChange={(v) =>
+                        void updateCfg({ bookmarks_bar: v as AppSettings['bookmarks_bar'] })
+                      }
                       options={[
                         ['newtab', 'Only show on New Tab page'],
                         ['always', 'Always'],
@@ -354,35 +566,38 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                     />
                   </Row>
                 )}
-                {matchesQuery('Show tab search button') && (
+                {!mobile && matchesQuery('Show tab search button') && (
                   <Row label="Show tab search button">
                     <Toggle
                       checked={cfg.show_tab_search}
-                      onChange={(v) => updateCfg({ show_tab_search: v })}
+                      onChange={(v) => void updateCfg({ show_tab_search: v })}
                     />
                   </Row>
                 )}
                 {matchesQuery('Show home button') && (
-                  <Row label="Show home button" sub={cfg.show_home_button ? 'Enabled' : 'Disabled'}>
+                  <Row
+                    label="Show home button"
+                    sub={cfg.show_home_button ? 'Enabled in navigation bar' : 'Disabled'}
+                  >
                     <Toggle
                       checked={cfg.show_home_button}
-                      onChange={(v) => updateCfg({ show_home_button: v })}
+                      onChange={(v) => void updateCfg({ show_home_button: v })}
                     />
                   </Row>
                 )}
                 {matchesQuery('Show autocomplete suggestions address bar history bookmarks') && (
-                  <div className="flex flex-col gap-3 px-4.5 py-3.5 border-b border-[#22252f] last:border-b-0">
-                    <div className="flex items-center justify-between">
+                  <div className="flex flex-col gap-3 px-4 py-3.5 border-b border-[#22252f] last:border-b-0">
+                    <div className="flex items-center justify-between gap-3">
                       <span className="text-[13.5px] text-[#e6e8ed]">
                         Show autocomplete suggestions in address bar
                       </span>
                       <Toggle
                         checked={cfg.autocomplete}
-                        onChange={(v) => updateCfg({ autocomplete: v })}
+                        onChange={(v) => void updateCfg({ autocomplete: v })}
                       />
                     </div>
                     <div
-                      className={`flex flex-col gap-2.5 pl-7 transition-opacity ${
+                      className={`flex flex-col gap-2.5 pl-5 transition-opacity ${
                         cfg.autocomplete ? 'opacity-100' : 'opacity-45 pointer-events-none'
                       }`}
                     >
@@ -390,14 +605,17 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                         [
                           ['ac_history', 'Browsing History'],
                           ['ac_bookmarks', 'Bookmarks'],
-                          ['ac_quick_cmds', 'Quick commands'],
+                          ['ac_quick_cmds', 'Quick Actions & Popular Sites'],
                         ] as const
                       ).map(([k, lbl]) => (
-                        <label key={k} className="flex items-center gap-3 cursor-pointer text-[13px] text-[#dcdfe6]">
+                        <label
+                          key={k}
+                          className="flex items-center gap-3 cursor-pointer text-[13px] text-[#dcdfe6]"
+                        >
                           <input
                             type="checkbox"
                             checked={cfg[k]}
-                            onChange={(e) => updateCfg({ [k]: e.target.checked })}
+                            onChange={(e) => void updateCfg({ [k]: e.target.checked })}
                             className="accent-[#a5b4fc] w-4 h-4 cursor-pointer"
                           />
                           <span>{lbl}</span>
@@ -418,7 +636,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   <Row label="Use vertical tabs" sub="Move the tab strip to a clean left sidebar">
                     <Toggle
                       checked={cfg.vertical_tabs}
-                      onChange={(v) => updateCfg({ vertical_tabs: v })}
+                      onChange={(v) => void updateCfg({ vertical_tabs: v })}
                     />
                   </Row>
                 )}
@@ -426,7 +644,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   <Row label="Always hide tab close button">
                     <Toggle
                       checked={cfg.hide_tab_close}
-                      onChange={(v) => updateCfg({ hide_tab_close: v })}
+                      onChange={(v) => void updateCfg({ hide_tab_close: v })}
                     />
                   </Row>
                 )}
@@ -434,7 +652,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   <Row label="Allow middle button click to close tabs">
                     <Toggle
                       checked={cfg.middle_click_close}
-                      onChange={(v) => updateCfg({ middle_click_close: v })}
+                      onChange={(v) => void updateCfg({ middle_click_close: v })}
                     />
                   </Row>
                 )}
@@ -442,7 +660,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   <Row label="Use scrollable tab strip">
                     <Toggle
                       checked={cfg.scrollable_tabs}
-                      onChange={(v) => updateCfg({ scrollable_tabs: v })}
+                      onChange={(v) => void updateCfg({ scrollable_tabs: v })}
                     />
                   </Row>
                 )}
@@ -450,7 +668,9 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   <Row label="Tab hover mode">
                     <Select
                       value={cfg.tab_hover_mode}
-                      onChange={(v) => updateCfg({ tab_hover_mode: v as AppSettings['tab_hover_mode'] })}
+                      onChange={(v) =>
+                        void updateCfg({ tab_hover_mode: v as AppSettings['tab_hover_mode'] })
+                      }
                       options={[
                         ['card', 'Card'],
                         ['none', 'None'],
@@ -465,7 +685,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   >
                     <Toggle
                       checked={cfg.inactive_tabs_dim}
-                      onChange={(v) => updateCfg({ inactive_tabs_dim: v })}
+                      onChange={(v) => void updateCfg({ inactive_tabs_dim: v })}
                     />
                   </Row>
                 )}
@@ -479,12 +699,12 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
               <Card>
                 {matchesQuery('Block trackers and ads adblock chromium') && (
                   <Row
-                    label="Trackers & ads blocking (Chromium Sub-Resource Filter)"
-                    sub="Intercepts network requests and hides cosmetic ad elements via adblock-rust"
+                    label="Trackers & ads blocking (Nuvora Shields)"
+                    sub="Intercepts ad/tracker network requests and hides cosmetic ad elements"
                   >
                     <Toggle
                       checked={cfg.adblock_enabled}
-                      onChange={(v) => updateCfg({ adblock_enabled: v })}
+                      onChange={(v) => void updateCfg({ adblock_enabled: v })}
                     />
                   </Row>
                 )}
@@ -495,7 +715,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   >
                     <Toggle
                       checked={cfg.https_upgrade}
-                      onChange={(v) => updateCfg({ https_upgrade: v })}
+                      onChange={(v) => void updateCfg({ https_upgrade: v })}
                     />
                   </Row>
                 )}
@@ -506,7 +726,31 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   >
                     <Toggle
                       checked={cfg.strip_tracking}
-                      onChange={(v) => updateCfg({ strip_tracking: v })}
+                      onChange={(v) => void updateCfg({ strip_tracking: v })}
+                    />
+                  </Row>
+                )}
+                {mobile && matchesQuery('Allow website cookies') && (
+                  <Row
+                    label="Allow website cookies"
+                    sub="Required by most sign-in sessions; disable to block all site cookies"
+                  >
+                    <Toggle
+                      checked={cfg.cookies_enabled !== false}
+                      onChange={(v) => void updateCfg({ cookies_enabled: v })}
+                    />
+                  </Row>
+                )}
+                {mobile && matchesQuery('Block third-party cookies in private tabs') && (
+                  <Row
+                    label="Block third-party cookies in Private tabs"
+                    sub="Prevents cross-site cookie tracking inside private tabs"
+                  >
+                    <Toggle
+                      checked={cfg.third_party_cookies_blocked_in_private !== false}
+                      onChange={(v) =>
+                        void updateCfg({ third_party_cookies_blocked_in_private: v })
+                      }
                     />
                   </Row>
                 )}
@@ -517,44 +761,75 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   >
                     <Toggle
                       checked={cfg.clear_on_exit}
-                      onChange={(v) => updateCfg({ clear_on_exit: v })}
+                      onChange={(v) => void updateCfg({ clear_on_exit: v })}
                     />
                   </Row>
                 )}
-                {matchesQuery('Delete browsing data clear history') && (
+                {matchesQuery('Delete browsing data clear history cookies cache') && (
                   <Row
-                    label="Delete browsing data"
-                    sub="Immediately clear all stored browsing history from SQLite"
+                    label="Clear browsing data"
+                    sub={
+                      mobile
+                        ? 'Wipe browsing history, cookies, WebStorage, and cached files immediately'
+                        : 'Immediately clear all stored browsing history from SQLite'
+                    }
                   >
                     <button
                       type="button"
-                      onClick={clearAllHistory}
-                      className="h-[34px] px-4 rounded-full border border-[#5b2630] bg-[#1e2029] hover:bg-rose-500/15 text-rose-300 text-[12.5px] font-medium transition-colors"
+                      onClick={() => void (mobile ? clearAllBrowsingData() : clearAllHistory())}
+                      className="h-[34px] px-4 rounded-full border border-[#5b2630] bg-[#1e2029] hover:bg-rose-500/15 text-rose-300 text-[12.5px] font-medium transition-colors shrink-0"
                     >
-                      Clear browsing history
+                      {mobile ? 'Clear all data' : 'Clear browsing history'}
                     </button>
                   </Row>
                 )}
               </Card>
+
+              {mobile && (
+                <div className="rounded-xl bg-[#14161f] border border-[#252836] p-3.5 text-[12px] text-[#949ba9] leading-relaxed">
+                  <strong className="text-[#d6dae4]">Private Browsing Storage Note:</strong> Private tabs never record URLs to Nuvora SQLite history or session storage, disable WebView disk cache and remote search suggestions, block third-party cookies by default, and purge session cookies when all private tabs close. Because Android System WebView shares a single process-wide <code className="text-[#a5b4fc]">CookieManager</code> across views on older Android versions, persistent first-party cookies set by a site may remain until you tap <em>Clear all data</em>.
+                </div>
+              )}
             </section>
           )}
 
           {!q && activeTab === 'history' && (
             <section className="flex flex-col gap-3">
-              <div className="flex justify-between items-center">
+              <div className="flex flex-wrap justify-between items-center gap-2.5">
                 <SectionTitle>Browsing History</SectionTitle>
                 <button
                   type="button"
-                  onClick={clearAllHistory}
+                  onClick={() => void clearAllHistory()}
                   className="h-[34px] px-4 rounded-full border border-[#5b2630] bg-[#1e2029] hover:bg-rose-500/15 text-rose-300 text-[12.5px] font-medium transition-colors"
                 >
                   Clear all history
                 </button>
               </div>
+
+              {/* Search History Input */}
+              <div className="h-10 rounded-xl bg-[#16181e] border border-[#2a2d38] focus-within:border-[#a5b4fc] px-3.5 flex items-center gap-2.5">
+                <SearchIcon className="w-4 h-4 text-[#8b919e] shrink-0" />
+                <input
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Search visited pages..."
+                  className="flex-1 bg-transparent border-0 outline-none text-[13px] text-[#e6e8ed]"
+                />
+                {historySearch && (
+                  <button
+                    type="button"
+                    onClick={() => setHistorySearch('')}
+                    className="text-[#8b919e] hover:text-white"
+                  >
+                    <CloseIcon className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
               <Card>
                 {history.length === 0 ? (
                   <div className="p-7 text-center text-[#7f8594] text-[13px]">
-                    No browsing history recorded
+                    {historySearch ? 'No matching history entries found' : 'No browsing history recorded'}
                   </div>
                 ) : (
                   history.map((h) => {
@@ -566,12 +841,13 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                     return (
                       <div
                         key={h.id}
-                        className="flex items-center gap-3 px-4.5 py-2.5 border-b border-[#22252f] last:border-b-0"
+                        className="flex items-center gap-3 px-4 py-2.5 border-b border-[#22252f] last:border-b-0"
                       >
                         {fav && <img src={fav} alt="" className="w-4 h-4 rounded-[3px] shrink-0" />}
                         <div className="flex-1 min-w-0">
                           <a
                             href={h.url}
+                            onClick={(e) => openTargetUrl(e, h.url)}
                             className="block text-[13px] text-[#e6e8ed] hover:text-[#a5b4fc] truncate no-underline"
                           >
                             {h.title || h.url}
@@ -583,10 +859,10 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                           type="button"
                           title="Remove from history"
                           onClick={async () => {
-                            await fetch('/api/history/delete', { method: 'POST', body: String(h.id) });
-                            loadHistory();
+                            await nuvoraApi.deleteHistoryItem(h.id);
+                            void loadHistory(historySearch);
                           }}
-                          className="w-7 h-7 rounded-md hover:bg-white/10 text-[#8c92a0] hover:text-white grid place-items-center"
+                          className="w-8 h-8 rounded-lg hover:bg-white/10 text-[#8c92a0] hover:text-white grid place-items-center shrink-0"
                         >
                           <CloseIcon className="w-3.5 h-3.5" />
                         </button>
@@ -602,7 +878,10 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
             <section className="flex flex-col gap-3">
               <SectionTitle>Bookmarks</SectionTitle>
               <Card>
-                <form onSubmit={handleAddBookmark} className="flex items-center gap-2.5 px-4.5 py-3">
+                <form
+                  onSubmit={handleAddBookmark}
+                  className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 px-4 py-3"
+                >
                   <input
                     value={bmTitle}
                     onChange={(e) => setBmTitle(e.target.value)}
@@ -619,12 +898,13 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                   />
                   <button
                     type="submit"
-                    className="h-9 px-4 rounded-full bg-[#a5b4fc] hover:bg-[#b8c4fd] text-[#12141b] font-semibold text-[12.5px] transition-colors"
+                    className="h-9 px-4 rounded-full bg-[#a5b4fc] hover:bg-[#b8c4fd] text-[#12141b] font-semibold text-[12.5px] transition-colors shrink-0"
                   >
                     Add
                   </button>
                 </form>
               </Card>
+
               <Card>
                 {bookmarks.length === 0 ? (
                   <div className="p-7 text-center text-[#7f8594] text-[13px]">
@@ -633,15 +913,60 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                 ) : (
                   bookmarks.map((b) => {
                     const fav = getFaviconUrl(b.url);
+                    const isEditing = editingBmId === b.id;
+
+                    if (isEditing) {
+                      return (
+                        <form
+                          key={b.id}
+                          onSubmit={handleSaveEditBookmark}
+                          className="flex flex-col gap-2 px-4 py-3 border-b border-[#22252f] last:border-b-0 bg-[#1a1d26]"
+                        >
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              value={editBmTitle}
+                              onChange={(e) => setEditBmTitle(e.target.value)}
+                              placeholder="Bookmark title"
+                              required
+                              className="flex-1 h-9 rounded-lg border border-[#343846] bg-[#12141a] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
+                            />
+                            <input
+                              value={editBmUrl}
+                              onChange={(e) => setEditBmUrl(e.target.value)}
+                              placeholder="https://..."
+                              required
+                              className="flex-[1.4] h-9 rounded-lg border border-[#343846] bg-[#12141a] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
+                            />
+                          </div>
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingBmId(null)}
+                              className="h-8 px-3.5 rounded-lg border border-white/15 text-[12px] text-[#c7cbd4]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              className="h-8 px-3.5 rounded-lg bg-[#a5b4fc] text-[#111318] font-semibold text-[12px]"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </form>
+                      );
+                    }
+
                     return (
                       <div
                         key={b.id}
-                        className="flex items-center gap-3 px-4.5 py-2.5 border-b border-[#22252f] last:border-b-0"
+                        className="flex items-center gap-3 px-4 py-2.5 border-b border-[#22252f] last:border-b-0"
                       >
                         {fav && <img src={fav} alt="" className="w-4 h-4 rounded-[3px] shrink-0" />}
                         <div className="flex-1 min-w-0">
                           <a
                             href={b.url}
+                            onClick={(e) => openTargetUrl(e, b.url)}
                             className="block text-[13px] text-[#e6e8ed] hover:text-[#a5b4fc] truncate no-underline"
                           >
                             {b.title || b.url}
@@ -650,15 +975,143 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                         </div>
                         <button
                           type="button"
+                          title="Edit bookmark"
+                          onClick={() => startEditBookmark(b)}
+                          className="w-8 h-8 rounded-lg hover:bg-white/10 text-[#8c92a0] hover:text-white grid place-items-center shrink-0"
+                        >
+                          <EditIcon className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
                           title="Delete bookmark"
                           onClick={async () => {
-                            await fetch('/api/bookmarks/delete', { method: 'POST', body: String(b.id) });
-                            loadBookmarks();
+                            await nuvoraApi.deleteBookmark(b.id);
+                            void loadBookmarks();
                           }}
-                          className="w-7 h-7 rounded-md hover:bg-white/10 text-[#8c92a0] hover:text-white grid place-items-center"
+                          className="w-8 h-8 rounded-lg hover:bg-white/10 text-[#8c92a0] hover:text-white grid place-items-center shrink-0"
                         >
                           <CloseIcon className="w-3.5 h-3.5" />
                         </button>
+                      </div>
+                    );
+                  })
+                )}
+              </Card>
+            </section>
+          )}
+
+          {!q && mobile && activeTab === 'downloads' && (
+            <section className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <SectionTitle>Downloads</SectionTitle>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadDownloads()}
+                    className="h-8 px-3 rounded-full border border-[#343846] bg-[#1a1c24] text-[12px] flex items-center gap-1.5"
+                  >
+                    <ReloadIcon className="w-3.5 h-3.5" />
+                    <span>Refresh</span>
+                  </button>
+                  {downloads.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await nuvoraApi.clearDownloads();
+                        void loadDownloads();
+                        showToast('Download list cleared');
+                      }}
+                      className="h-8 px-3 rounded-full border border-[#5b2630] bg-[#1e2029] text-rose-300 text-[12px]"
+                    >
+                      Clear list
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <Card>
+                <form
+                  onSubmit={handleManualDownload}
+                  className="flex items-center gap-2 px-3.5 py-3"
+                >
+                  <DownloadIcon className="w-4 h-4 text-[#8c92a0] shrink-0" />
+                  <input
+                    value={manualDownloadUrl}
+                    onChange={(e) => setManualDownloadUrl(e.target.value)}
+                    placeholder="Direct file URL (https://...)"
+                    required
+                    className="flex-1 h-9 rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[12.5px] outline-none focus:border-[#a5b4fc] min-w-0"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 px-3.5 rounded-full bg-[#a5b4fc] text-[#111318] font-semibold text-[12px] shrink-0"
+                  >
+                    Download
+                  </button>
+                </form>
+              </Card>
+
+              <Card>
+                {downloads.length === 0 ? (
+                  <div className="p-7 text-center text-[#7f8594] text-[13px]">
+                    No downloads yet. Files downloaded in Nuvora are saved to your device&apos;s Downloads folder.
+                  </div>
+                ) : (
+                  downloads.map((dl) => {
+                    const sizeText =
+                      dl.bytes_total > 0
+                        ? `${(dl.bytes_total / (1024 * 1024)).toFixed(2)} MB`
+                        : dl.bytes_downloaded && dl.bytes_downloaded > 0
+                        ? `${(dl.bytes_downloaded / 1024).toFixed(0)} KB`
+                        : '';
+                    const badgeClass =
+                      dl.status === 'completed'
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25'
+                        : dl.status === 'failed'
+                        ? 'bg-rose-500/15 text-rose-300 border-rose-400/25'
+                        : 'bg-[#a5b4fc]/15 text-[#c7d2fe] border-[#a5b4fc]/25';
+
+                    const pct =
+                      dl.status === 'running' &&
+                      dl.bytes_total > 0 &&
+                      typeof dl.bytes_downloaded === 'number'
+                        ? Math.min(100, Math.round((dl.bytes_downloaded / dl.bytes_total) * 100))
+                        : null;
+
+                    return (
+                      <div
+                        key={dl.id}
+                        className="flex flex-col gap-2 px-4 py-3 border-b border-[#22252f] last:border-b-0"
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13px] font-medium text-[#e6e8ed] truncate">
+                              {dl.file_name}
+                            </div>
+                            <div className="text-[11.5px] text-[#7f8594] truncate">{dl.url}</div>
+                            {dl.error && (
+                              <div className="text-[11.5px] text-rose-300 mt-0.5">{dl.error}</div>
+                            )}
+                          </div>
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            <span
+                              className={`text-[11px] font-medium px-2.5 py-0.5 rounded-full border capitalize ${badgeClass}`}
+                            >
+                              {pct !== null ? `${pct}%` : dl.status}
+                            </span>
+                            {sizeText && (
+                              <span className="text-[11px] text-[#7f8594]">{sizeText}</span>
+                            )}
+                          </div>
+                        </div>
+                        {pct !== null && (
+                          <div className="w-full h-1.5 rounded-full bg-white/8 overflow-hidden">
+                            <div
+                              className="h-full bg-[#a5b4fc] transition-all duration-200"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -670,7 +1123,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
       </div>
 
       <div
-        className={`fixed bottom-5 right-6 bg-[#1f222b] border border-[#353947] text-[#e4e6eb] px-4 py-2 rounded-lg text-[12.5px] pointer-events-none transition-all duration-150 ${
+        className={`fixed bottom-5 right-5 bg-[#1f222b] border border-[#353947] text-[#e4e6eb] px-4 py-2 rounded-lg text-[12.5px] pointer-events-none transition-all duration-150 z-50 ${
           toastMsg ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'
         }`}
       >
@@ -682,14 +1135,32 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
           mode="import-only"
           onComplete={() => {
             setImportModalOpen(false);
-            loadBookmarks();
-            loadHistory();
+            void loadBookmarks();
+            void loadHistory(historySearch);
           }}
         />
       )}
     </div>
   );
 };
+
+const MobilePill: React.FC<{ active: boolean; label: string; onClick: () => void }> = ({
+  active,
+  label,
+  onClick,
+}) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className={`h-8 px-3.5 rounded-full text-[12px] font-medium shrink-0 transition-colors ${
+      active
+        ? 'bg-[#a5b4fc]/20 text-[#c7d2fe] border border-[#a5b4fc]/35'
+        : 'bg-[#1a1c24] text-[#9ea4b3] border border-[#282c38]'
+    }`}
+  >
+    {label}
+  </button>
+);
 
 const NavBtn: React.FC<{
   active: boolean;
@@ -717,7 +1188,9 @@ const SectionTitle: React.FC<{ children: React.ReactNode; className?: string }> 
 }) => <h2 className={`text-[15px] font-semibold text-[#f1f3f7] pl-0.5 ${className}`}>{children}</h2>;
 
 const Card: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div className="bg-[#16181e] border border-[#232630] rounded-[10px] overflow-hidden">{children}</div>
+  <div className="bg-[#16181e] border border-[#232630] rounded-[10px] overflow-hidden">
+    {children}
+  </div>
 );
 
 const Row: React.FC<{
@@ -725,8 +1198,8 @@ const Row: React.FC<{
   sub?: string;
   children: React.ReactNode;
 }> = ({ label, sub, children }) => (
-  <div className="flex items-center justify-between gap-4 min-h-[54px] px-4.5 py-3 border-b border-[#22252f] last:border-b-0">
-    <div className="flex flex-col gap-0.5">
+  <div className="flex items-center justify-between gap-3.5 min-h-[54px] px-4 py-3 border-b border-[#22252f] last:border-b-0">
+    <div className="flex flex-col gap-0.5 min-w-0">
       <div className="text-[13.5px] text-[#e6e8ed]">{label}</div>
       {sub && <div className="text-[12px] text-[#8c92a0]">{sub}</div>}
     </div>
@@ -757,7 +1230,7 @@ const Select: React.FC<{
   <select
     value={value}
     onChange={(e) => onChange(e.target.value)}
-    className="h-9 min-w-[215px] rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc] cursor-pointer"
+    className="h-9 min-w-[145px] sm:min-w-[215px] rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[13px] outline-none focus:border-[#a5b4fc] cursor-pointer"
   >
     {options.map(([val, lbl]) => (
       <option key={val} value={val}>

@@ -1,17 +1,25 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
+import { isAndroid } from './platform';
 import { BrowserWindow } from './components/BrowserWindow';
 import { ContextMenu } from './components/ContextMenu';
 import { NewTabPage } from './components/NewTabPage';
 import { OmniboxPopup } from './components/OmniboxPopup';
 import { SettingsPanel } from './components/SettingsPanel';
+import { MobileBrowserShell } from './components/mobile/MobileBrowserShell';
 
 function resolveSurface(): React.ReactNode {
   const params = new URLSearchParams(window.location.search);
   const surface = params.get('surface');
   const path = window.location.pathname.replace(/^\//, '');
 
+  // Android Mobile adaptive shell (never renders desktop TitleBar / WindowControls / flyouts)
+  if (isAndroid() || surface === 'mobile') {
+    return <MobileBrowserShell />;
+  }
+
+  // Windows Desktop surfaces (preserved 100%)
   if (surface === 'chrome' || path === 'chrome') {
     const vtabs = params.get('vtabs') === '1';
     return <BrowserWindow verticalPaneOnly={vtabs} />;

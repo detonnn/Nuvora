@@ -18,6 +18,7 @@
   <img src="https://img.shields.io/badge/Tailwind_CSS-4-06B6D4?logo=tailwindcss" alt="Tailwind CSS"/>
   <img src="https://img.shields.io/badge/Chromium-WebView2-4285F4?logo=googlechrome" alt="Chromium"/>
   <img src="https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows" alt="Windows"/>
+  <img src="https://img.shields.io/badge/Platform-Android_8.0+-3DDC84?logo=android&logoColor=white" alt="Android"/>
 </p>
 
 ---
@@ -34,11 +35,18 @@ Designed around performance, simplicity, and user experience, Nuvora aims to mak
 
 ## Download Nuvora
 
-Prebuilt Windows 10 / 11 (64-bit / x64) releases are published on [**GitHub Releases**](https://github.com/detonnn/Nuvora/releases/latest).
+**➡️ Download the latest release:** https://github.com/detonnn/Nuvora/releases
 
-### Option 1: Windows Installer (Recommended)
+Each release includes platform binaries and a `SHA256SUMS.txt` checksum file.
 
-1. Download **`Nuvora-Setup-x64-v<version>.exe`** (or `Nuvora-Setup-x64.exe`) from [GitHub Releases](https://github.com/detonnn/Nuvora/releases/latest).
+### Windows (Windows 10 / 11, x64)
+
+- **Installer (Recommended):** `Nuvora-Setup-x64-v<version>.exe`
+- **Portable ZIP:** `Nuvora-Portable-x64-v<version>.zip`
+
+#### Option 1: Windows Installer (Recommended)
+
+1. Download **`Nuvora-Setup-x64-v<version>.exe`** from [GitHub Releases](https://github.com/detonnn/Nuvora/releases/latest).
 2. Run the installer and follow the setup wizard:
    - Installs Nuvora to `C:\Program Files\Nuvora` (or per-user AppData when run with `/CURRENTUSER`).
    - Creates a **Start Menu** shortcut and an optional **Desktop** shortcut.
@@ -48,26 +56,48 @@ Prebuilt Windows 10 / 11 (64-bit / x64) releases are published on [**GitHub Rele
 
 > **Note on Windows SmartScreen:** Release binaries are currently unsigned (no commercial Authenticode certificate is configured). If Windows SmartScreen displays an *"Windows protected your PC"* prompt, click **More info** → **Run anyway** after verifying the file's SHA-256 checksum against `SHA256SUMS.txt`.
 
-### Option 2: Portable ZIP
+#### Option 2: Portable ZIP
 
-1. Download **`Nuvora-Portable-x64-v<version>.zip`** (or `Nuvora-Portable-x64.zip`) from [GitHub Releases](https://github.com/detonnn/Nuvora/releases/latest).
+1. Download **`Nuvora-Portable-x64-v<version>.zip`** from [GitHub Releases](https://github.com/detonnn/Nuvora/releases/latest).
 2. Extract the entire archive to a normal Windows folder (for example, `C:\Apps\Nuvora`).
 3. Double-click **`Nuvora.exe`** to launch Nuvora (or run `Check-WebView2.cmd` to verify WebView2 availability first).
    - Persistent browser data is stored in `%LOCALAPPDATA%\Nuvora` by default (or a custom directory via the `NUVORA_DATA_DIR` environment variable).
 
-### Prerequisites (WebView2 Runtime)
+#### Windows prerequisites (WebView2 Runtime)
 
 - **Operating System:** Windows 10 or Windows 11 (x64)
 - **Runtime:** [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
   - Pre-installed by default on Windows 11 and up-to-date Windows 10 systems.
   - Both the installer and `Nuvora.exe` automatically check whether WebView2 Runtime is installed and guide you to Microsoft's official Evergreen distribution if needed.
 
-### Verifying Checksums
+### Android (Android 8.0+ / API 26+)
 
-Each release includes a `SHA256SUMS.txt` file. You can verify your download in PowerShell:
+- **Download APK:** [`Nuvora-Android-v<version>.apk`](https://github.com/detonnn/Nuvora/releases/latest) from [GitHub Releases](https://github.com/detonnn/Nuvora/releases)
+- **Minimum supported Android version:** Android 8.0 Oreo (API 26)
+
+#### Install on your Android phone (no PC / no Android Studio)
+
+1. Open the [Nuvora Releases page](https://github.com/detonnn/Nuvora/releases) on your Android phone.
+2. Download **`Nuvora-Android-v<version>.apk`** from the latest release assets.
+3. Open the downloaded APK.
+4. If Android asks, allow installation from your browser or file manager (**Install unknown apps**).
+5. Complete installation and launch **Nuvora**.
+
+> Android may show a warning for apps installed outside Google Play. This is normal for sideloaded APKs. Verify the APK's SHA-256 checksum against `SHA256SUMS.txt` on the same release before installing.
+
+### Verifying checksums
+
+Each release includes a `SHA256SUMS.txt` file. You can verify your download:
 
 ```powershell
-Get-FileHash .\Nuvora-Setup-x64-v1.0.0.exe -Algorithm SHA256
+# Windows (PowerShell) — replace <version> with the release version (e.g. 1.2.0)
+Get-FileHash .\Nuvora-Setup-x64-v<version>.exe -Algorithm SHA256
+Get-FileHash .\Nuvora-Android-v<version>.apk -Algorithm SHA256
+```
+
+```bash
+# Android/Termux/Linux
+sha256sum Nuvora-Android-v<version>.apk
 ```
 
 ## Features
@@ -210,9 +240,152 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-windows.ps
 Pushing a semantic version tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs TypeScript validation, Rust tests, release compilation, Inno Setup packaging, Portable ZIP creation, and SHA-256 checksum generation before publishing the GitHub Release:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+# Use the next unreleased semantic version (do NOT reuse v1.0.0 / v1.0.1 / v1.1.0)
+git tag v1.2.0
+git push origin v1.2.0
 ```
+
+---
+
+## Nuvora Mobile (Android)
+
+**Nuvora Mobile** extends the Nuvora browser ecosystem to Android (`com.nuvora.browser`) with an adaptive mobile interface built on the shared React 19 + TypeScript + Tailwind CSS 4 frontend and a native Kotlin + Android System WebView engine.
+
+### Platform Specifications
+
+- **Application ID:** `com.nuvora.browser`
+- **Minimum Android Version:** Android 8.0 Oreo (`minSdk = 26`)
+- **Target / Compile SDK:** Android 15 (`targetSdk = 35`, `compileSdk = 35`)
+- **Version Synchronization:** `versionName` (e.g., `1.0.0`) and `versionCode` (e.g., `10000`) are synchronized automatically from [`Cargo.toml`](Cargo.toml).
+
+### Mobile Architecture
+
+```text
+Nuvora Mobile (android/)
+│
+├── Kotlin Native Engine (com.nuvora.browser)
+│   ├── MainActivity           — Edge-to-edge WindowInsets, IME handling, RoleManager, Back navigation
+│   ├── BrowserEngineController — Multi-tab Android System WebView lifecycle, SSL enforcement, HTML5 fullscreen video
+│   ├── NuvoraJsBridge         — Token-authenticated, origin-restricted JSON RPC bridge (UI WebView only)
+│   ├── UrlPolicy              — Omnibox URL/search resolver, tracking parameter sanitizer, HTTPS upgrade, intent guard
+│   ├── AdblockEngine          — Network & cosmetic ad/tracker filter consuming shared src/adblock/default_filters.txt
+│   ├── SuggestionEngine       — Quick Actions, Popular Sites, Bookmarks, History & live search autocomplete
+│   ├── DownloadController     — Validated Android DownloadManager integration & live status queries
+│   └── NuvoraDatabase         — Persistent SQLite storage (bookmarks, history, settings, sessions, downloads)
+│
+└── Shared React 19 + TypeScript UI (frontend/)
+    ├── Platform Abstraction   — Explicit desktop vs android runtime detection (src/platform/)
+    ├── MobileBrowserShell     — Adaptive mobile layout, one-handed bottom bar, card tab switcher, omnibox & menu sheets
+    ├── MobileOnboarding       — First-run Nuvora Mobile welcome, privacy overview & Default Browser role guidance
+    └── Shared Surfaces        — Adaptive NewTabPage & SettingsPanel (Bookmarks Add/Edit/Delete, History Search, Privacy, Downloads)
+```
+
+### Android Build Prerequisites
+
+- **JDK 17** (Eclipse Temurin / OpenJDK 17 recommended)
+- **Android SDK** (`platforms;android-35`, `build-tools;35.0.0`, `platform-tools`) with `ANDROID_HOME` set (or `sdk.dir` in `android/local.properties`)
+- **Node.js** 20+ and **npm**
+
+### Building the Android APK Locally
+
+1. **Build the shared React frontend:**
+
+```powershell
+cd frontend
+npm ci
+npx tsc -b
+npm run build
+cd ..
+```
+
+2. **Run Kotlin unit tests, Android Lint, and assemble the Debug & Release APKs** (`preBuild` automatically syncs `frontend/dist`, `ui/logo.png`, `ui/wallpapers`, and `src/adblock/default_filters.txt` into Android assets):
+
+```bash
+# macOS / Linux
+cd android
+./gradlew :app:testDebugUnitTest
+./gradlew :app:lint
+./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
+```
+
+```powershell
+# Windows PowerShell
+cd android
+.\gradlew.bat :app:testDebugUnitTest
+.\gradlew.bat :app:lint
+.\gradlew.bat :app:assembleDebug
+.\gradlew.bat :app:assembleRelease
+```
+
+### Production Signing Instructions
+
+Private signing keys and passwords must **never** be committed to the repository (`*.jks` and `*.keystore` are git-ignored).
+
+1. **Generate an upload/release keystore outside the repository** (one-time setup):
+
+```bash
+keytool -genkeypair -v \
+  -keystore ~/nuvora-release.jks \
+  -keyalg RSA -keysize 2048 -validity 10000 \
+  -alias nuvora-release
+```
+
+2. **Build a production-signed Release APK locally** by supplying environment variables:
+
+```bash
+export NUVORA_KEYSTORE_PATH="$HOME/nuvora-release.jks"
+export NUVORA_KEYSTORE_PASSWORD="<your-keystore-password>"
+export NUVORA_KEY_ALIAS="nuvora-release"
+export NUVORA_KEY_PASSWORD="<your-key-password>"
+
+cd android
+./gradlew :app:assembleRelease
+```
+
+```powershell
+# Windows PowerShell
+$env:NUVORA_KEYSTORE_PATH = "$HOME\nuvora-release.jks"
+$env:NUVORA_KEYSTORE_PASSWORD = "<your-keystore-password>"
+$env:NUVORA_KEY_ALIAS = "nuvora-release"
+$env:NUVORA_KEY_PASSWORD = "<your-key-password>"
+
+cd android
+.\gradlew.bat :app:assembleRelease
+```
+
+3. **GitHub Actions CI Signing (required for public release tags):** Configure these encrypted repository secrets (Settings → Secrets and variables → Actions) for [`.github/workflows/android.yml`](.github/workflows/android.yml):
+   - `NUVORA_KEYSTORE_BASE64` — your release `.jks`/`.keystore` file, base64-encoded (PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes('nuvora-release.jks'))`; Linux/macOS: `base64 -w0 nuvora-release.jks`).
+   - `NUVORA_KEYSTORE_PASSWORD` — keystore password.
+   - `NUVORA_KEY_ALIAS` — key alias (e.g. `nuvora-release`).
+   - `NUVORA_KEY_PASSWORD` — key password.
+
+   On a `v*` release tag the workflow **fails** if any signing secret is missing, decodes the keystore only inside the runner temp dir, verifies the APK signature with `apksigner`, and refuses a debug-signed APK. On non-tag builds (branch/PR) it builds a debug APK artifact only (no production signing).
+
+### APK Output Locations
+
+- **Debug APK:** `android/app/build/outputs/apk/debug/app-debug.apk`
+- **Release APK:** `android/app/build/outputs/apk/release/app-release.apk`
+
+### Installing the Debug APK & Device QA Checklist
+
+Using **ADB** with USB Debugging enabled on an Android 8.0+ phone:
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Or copy `app-debug.apk` directly to your Android device, tap it in your Files app, and allow installation when prompted.
+
+Before publishing a public Android release, complete the full manual hardware verification protocol in [**`android/DEVICE_QA_CHECKLIST.md`**](android/DEVICE_QA_CHECKLIST.md) (covering Android 8–15, compact & large screens, keyboard/IME focus, multi-tab hibernation, private tabs, SSL/intent security, downloads, fullscreen HTML5 video, rotation, and low-memory resilience).
+
+### Known Mobile Limitations & Privacy Notes
+
+- **Strictly Local Device Storage (`allowBackup="false"`):** Android cloud Auto Backup is disabled so `nuvora_mobile.db` (bookmarks, browsing history, settings, downloads) and WebView site storage are never uploaded automatically to third-party cloud backups.
+- **Private Browsing & Cookie Storage:** Private tabs never write visited URLs to Nuvora's SQLite history, persisted session state, or `onSaveInstanceState` bundles across cold process death; they disable WebView disk cache and remote search autocomplete queries, block third-party cookies by default, and clear session cookies when all private tabs close. Because Android System WebView shares a single process-wide `CookieManager` instance across `WebView` instances on older Android releases, persistent first-party cookies set during a session can remain until **Settings → Shields & Privacy → Clear all data** is executed.
+- **Adblock Scope on Android WebView:** `AdblockEngine` intercepts sub-resource requests (`shouldInterceptRequest`) against Nuvora's bundled filter list and injects domain/generic cosmetic CSS rules, without requiring custom VPN/root hooks. Advanced procedural JS scriptlets and desktop WebView2 frame-cancellation hooks remain desktop-specific.
+- **Downloads:** Direct HTTP/HTTPS downloads are handled via Android `DownloadManager` and saved to the device's public `Downloads` folder; `blob:` and `data:` URLs generated purely in-memory by client-side web apps display an explicit unsupported notice rather than failing silently.
+- **Low-Memory Tab Hibernation:** To prevent renderer OOM crashes on 2 GB–3 GB Android devices, Nuvora keeps at most 5 live `WebView` instances active in RAM simultaneously (evicting older background tabs on an LRU basis or when Android dispatches `onTrimMemory`, and recovering cleanly via `onRenderProcessGone`). Hibernated background tabs reload seamlessly when re-selected.
 
 ## License
 

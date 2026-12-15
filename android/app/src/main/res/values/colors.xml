@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nv_strip">#0D0E11</color>
+    <color name="nv_bg">#101115</color>
+    <color name="nv_bar">#1C1E24</color>
+    <color name="nv_card">#16181E</color>
+    <color name="nv_accent">#A5B4FC</color>
+    <color name="nv_fg">#E4E6EB</color>
+    <color name="ic_launcher_background">#101115</color>
+</resources>

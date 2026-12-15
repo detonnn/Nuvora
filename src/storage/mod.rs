@@ -242,6 +242,21 @@ impl Storage {
         let _ = self.conn.execute("DELETE FROM bookmarks WHERE id=?1", params![id]);
     }
 
+    pub fn update_bookmark(&self, id: i64, title: &str, url: &str) -> bool {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return false;
+        }
+        let clean_title = if title.trim().is_empty() { clean_url } else { title.trim() };
+        self.conn
+            .execute(
+                "UPDATE bookmarks SET title=?1, url=?2 WHERE id=?3",
+                params![clean_title, clean_url, id],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
     pub fn insert_bookmark_if_new(&self, url: &str, title: &str) -> bool {
         let clean_url = url.trim();
         if clean_url.is_empty() || self.is_bookmarked(clean_url) {
@@ -321,6 +336,9 @@ mod tests {
             store.save_settings(&cfg).unwrap();
 
             assert!(store.toggle_bookmark("https://rust-lang.org/", "Rust"));
+            let bms = store.list_bookmarks();
+            assert_eq!(bms.len(), 1);
+            assert!(store.update_bookmark(bms[0].id, "Rust Official", "https://www.rust-lang.org/"));
             store.add_history("https://rust-lang.org/learn", "Learn Rust").unwrap();
             store.save_session(&["https://rust-lang.org/".to_string()]);
         }
@@ -331,7 +349,8 @@ mod tests {
             assert_eq!(cfg.profile_name, "Explorer");
             assert_eq!(cfg.search_engine, "duckduckgo");
             assert_eq!(cfg.trackers_blocked, 42);
-            assert!(reopened.is_bookmarked("https://rust-lang.org/"));
+            assert!(reopened.is_bookmarked("https://www.rust-lang.org/"));
+            assert_eq!(reopened.list_bookmarks()[0].title, "Rust Official");
             assert_eq!(reopened.list_bookmarks().len(), 1);
             assert_eq!(reopened.list_history(10).len(), 1);
             assert_eq!(reopened.load_session(), vec!["https://rust-lang.org/".to_string()]);

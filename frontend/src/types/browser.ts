@@ -27,6 +27,8 @@ export interface AppSettings {
   https_upgrade: boolean;
   strip_tracking: boolean;
   clear_on_exit: boolean;
+  cookies_enabled?: boolean;
+  third_party_cookies_blocked_in_private?: boolean;
   trackers_blocked: number;
   onboarding_completed: boolean;
 }
@@ -66,6 +68,7 @@ export interface TabInfo {
   url: string;
   private: boolean;
   loading: boolean;
+  progress?: number;
   can_go_back: boolean;
   can_go_forward: boolean;
 }
@@ -74,6 +77,7 @@ export interface BookmarkItem {
   id: number;
   url: string;
   title: string;
+  created_at?: number;
 }
 
 export interface HistoryItem {
@@ -83,12 +87,39 @@ export interface HistoryItem {
   visited_at: number;
 }
 
+export interface DownloadItem {
+  id: number;
+  system_download_id: number;
+  url: string;
+  file_name: string;
+  mime_type: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  bytes_downloaded?: number;
+  bytes_total: number;
+  error?: string;
+  created_at: number;
+}
+
+export interface BrowserVersionInfo {
+  product: string;
+  tagline: string;
+  platform: 'desktop' | 'android';
+  versionName: string;
+  versionCode?: number;
+  productionSigned?: boolean;
+  webViewPackage?: string;
+}
+
 export interface BrowserState {
+  platform?: 'desktop' | 'android';
+  version?: string;
   tabs: TabInfo[];
   active: number | null;
   url: string;
+  title?: string;
   private: boolean;
   loading: boolean;
+  progress?: number;
   can_go_back: boolean;
   can_go_forward: boolean;
   zoom: number;

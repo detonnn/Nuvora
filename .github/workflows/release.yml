@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# Serialize with android.yml so both workflows cannot race on the same GitHub Release/tag.
+concurrency:
+  group: publish-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -32,6 +37,10 @@ jobs:
           $tag = $rawRef.Trim()
           if ([string]::IsNullOrWhiteSpace($tag) -or $tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
             throw "Invalid semantic version tag '$tag'. Expected format like v1.0.0"
+          }
+          # DO NOT PUBLISH over existing v1.0.0 (already published desktop release). Never reuse/move it.
+          if ($tag -eq 'v1.0.0') {
+            throw "Refusing to publish for v1.0.0. v1.0.0 is already published and must not be reused/overwritten."
           }
           $semver = ([string]$Matches[1]).Trim()
           $isPrerelease = if ($semver.Contains("-")) { "true" } else { "false" }
@@ -273,7 +282,7 @@ jobs:
 
           Write-Host "==> All release artifacts and SHA-256 checksums verified successfully!"
 
-      - name: Publish GitHub Release and upload assets
+      - name: Publish GitHub Release and upload assets (no overwrite)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -293,38 +302,98 @@ jobs:
 
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $notes = @(
-            "**Nuvora $tag** — *Explore Beyond.*"
+            "# Nuvora $tag — Explore Beyond."
             ""
-            "### Downloads (Windows 10 / 11 x64)"
-            "- **Windows Installer:** ``Nuvora-Setup-x64-$tag.exe`` (Recommended — creates Start Menu shortcuts, optional Desktop shortcut, uninstaller, and automatically checks for Microsoft Edge WebView2 Runtime)"
-            "- **Portable Archive:** ``Nuvora-Portable-x64-$tag.zip`` (Extract to any directory and run ``Nuvora.exe``)"
-            "- **Checksums:** ``SHA256SUMS.txt``"
+            "A fast, private, and seamless browsing experience across desktop and mobile."
             ""
-            "### SHA-256 Checksums"
+            "## Windows (Windows 10 / 11, x64)"
+            "- **Windows Installer (Recommended):** ``Nuvora-Setup-x64-$tag.exe``"
+            "  - Creates Start Menu/Desktop shortcuts, uninstaller, and checks for Microsoft Edge WebView2 Runtime."
+            "- **Portable Archive:** ``Nuvora-Portable-x64-$tag.zip``"
+            "  - Extract to any folder and run ``Nuvora.exe``."
+            ""
+            "## Android (Android 8.0+ / API 26+)"
+            "- **APK:** ``Nuvora-Android-$tag.apk`` (published by the Android release workflow; production-signed)"
+            "  - Minimum Android version: **Android 8.0 Oreo (API 26)**"
+            "  - Target/compile SDK: Android 15 (API 35)"
+            ""
+            "### Android installation (sideload)"
+            "1. Open this GitHub Release page on your Android phone."
+            "2. Download **Nuvora-Android-$tag.apk** from the Assets section below."
+            "3. Open the downloaded APK."
+            "4. If Android asks, allow installation from your browser or file manager (\"Install unknown apps\")."
+            "5. Complete installation and launch **Nuvora**."
+            ""
+            "> Android may show a warning for apps installed outside Google Play. This is normal for sideloaded APKs. Verify the SHA-256 checksum below before installing."
+            ""
+            "## SHA-256 Checksums"
             '```text'
             $sumsText
             '```'
+            ""
+            "## Known limitations"
+            "- Windows binaries are currently unsigned (SmartScreen may prompt; verify checksum first)."
+            "- Android APK is sideloaded (not distributed via Google Play)."
+            "- Android private browsing is best-effort due to WebView cookie storage behavior; use **Settings → Shields & Privacy → Clear all data** to fully clear session cookies on older WebView versions."
+            "- Android ad/tracker blocking covers network sub-resources and cosmetic rules; advanced desktop-only scriptlet/frame-cancellation hooks do not apply on Android WebView."
+            "- ``blob:`` / ``data:`` downloads generated in-memory by web apps are not supported; direct HTTP/HTTPS downloads are saved to the device Downloads folder."
+            "- Low-memory devices may hibernate background tabs (they reload when reselected)."
           ) -join "`n"
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding UTF8
 
-          $ghArgs = @(
-            "release", "create", $tag,
-            $installer,
-            $portable,
-            $sumsFile,
-            "--title", "Nuvora $tag",
-            "--notes-file", $notesPath,
-            "--generate-notes"
-          )
-          if ("${{ steps.version.outputs.prerelease }}" -eq "true") {
-            $ghArgs += "--prerelease"
-          }
-
+                              # Never overwrite an existing published release. If it exists, only add missing Windows assets (idempotent retry-safe).
           $existing = & gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag already exists; uploading/overwriting assets..."
-            & gh release upload $tag $installer $portable $sumsFile --clobber
+            $assetNames = @(& gh release view $tag --json assets --jq '.assets[].name')
+            if ($LASTEXITCODE -ne 0) { throw "Failed to query existing release assets." }
+            $winNames = @((Split-Path -Leaf $installer), (Split-Path -Leaf $portable))
+            $toUpload = @()
+            foreach ($pair in @(@{Path=$installer; Name=(Split-Path -Leaf $installer)}, @{Path=$portable; Name=(Split-Path -Leaf $portable)})) {
+              if ($assetNames -contains $pair.Name) {
+                Write-Host "Release asset '$($pair.Name)' already exists on $tag; skipping upload (no overwrite)."
+              } else {
+                $toUpload += $pair.Path
+              }
+            }
+            # Merge SHA256SUMS.txt with any existing entries (e.g., Android APK) without dropping them.
+            # Note: SHA256SUMS.txt is the only asset updated in-place (content-merged); binary assets are never overwritten.
+            $tmpDir = Join-Path $env:RUNNER_TEMP "sums-merge"
+            New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+            $merged = Join-Path $tmpDir "SHA256SUMS-merged.txt"
+            $winLines = @(Get-Content -LiteralPath $sumsFile | Where-Object { $_.Trim() -ne "" })
+            $otherLines = @()
+            & gh release download $tag --pattern "SHA256SUMS.txt" --dir $tmpDir 2>$null
+            $dlPath = Join-Path $tmpDir "SHA256SUMS.txt"
+            if (Test-Path -LiteralPath $dlPath) {
+              foreach ($line in @(Get-Content -LiteralPath $dlPath)) {
+                $t = ([string]$line).Trim()
+                if ([string]::IsNullOrEmpty($t)) { continue }
+                $skip = $false
+                foreach ($wn in $winNames) { if ($t.EndsWith("  $wn") -or $t.EndsWith(" *$wn")) { $skip = $true } }
+                if (-not $skip) { $otherLines += $t }
+              }
+            }
+            $all = @($otherLines + $winLines | Where-Object { $_ -and $_.Trim() -ne "" } | Select-Object -Unique)
+            Set-Content -LiteralPath $merged -Value ($all -join "`n") -Encoding ASCII
+            if ($toUpload.Count -gt 0) {
+              & gh release upload $tag @toUpload
+              if ($LASTEXITCODE -ne 0) { throw "Failed to upload Windows assets to existing release." }
+            }
+            & gh release upload $tag "$merged#SHA256SUMS.txt" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to update SHA256SUMS.txt on existing release." }
+            Write-Host "Windows release assets ensured on $tag (no binaries overwritten; SHA256SUMS merged)."
           } else {
+            $ghArgs = @(
+              "release", "create", $tag,
+              $installer,
+              $portable,
+              $sumsFile,
+              "--title", "Nuvora $tag",
+              "--notes-file", $notesPath
+            )
+            if ("${{ steps.version.outputs.prerelease }}" -eq "true") {
+              $ghArgs += "--prerelease"
+            }
             & gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release." }
           }
-          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release." }

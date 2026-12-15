@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { AppSettings, SearchEngineId, SuggestionItem } from '../types/browser';
+import { nuvoraApi } from '../bridge/api';
 import { DEFAULT_SETTINGS, getFaviconUrl } from '../bridge/ipc';
+import { isAndroid } from '../platform';
+import type { AppSettings, SearchEngineId, SuggestionItem } from '../types/browser';
 import {
   ClockIcon,
   CloseIcon,
+  EditIcon,
   GlobeIcon,
   ImageIcon,
   PlusIcon,
@@ -24,6 +27,10 @@ interface WallpaperConfig {
   name?: string;
 }
 
+interface NewTabPageProps {
+  onMobileOpenOmnibox?: () => void;
+}
+
 const DEFAULT_SITES: SiteTile[] = [
   { n: 'YouTube', u: 'https://www.youtube.com/' },
   { n: 'Google', u: 'https://www.google.com/' },
@@ -31,6 +38,13 @@ const DEFAULT_SITES: SiteTile[] = [
   { n: 'Gemini', u: 'https://gemini.google.com/' },
   { n: 'Claude', u: 'https://claude.ai/' },
   { n: 'Reddit', u: 'https://www.reddit.com/' },
+];
+
+const SUGGESTED_WEBSITES: SiteTile[] = [
+  { n: 'Wikipedia', u: 'https://www.wikipedia.org/' },
+  { n: 'DuckDuckGo', u: 'https://duckduckgo.com/' },
+  { n: 'MDN Docs', u: 'https://developer.mozilla.org/' },
+  { n: 'Hacker News', u: 'https://news.ycombinator.com/' },
 ];
 
 const WALLPAPERS = [
@@ -48,9 +62,11 @@ const SEARCH_URLS: Record<SearchEngineId, string> = {
   bing: 'https://www.bing.com/search?q=',
 };
 
-export const NewTabPage: React.FC = () => {
+export const NewTabPage: React.FC<NewTabPageProps> = ({ onMobileOpenOmnibox }) => {
+  const mobile = isAndroid();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [showWelcome, setShowWelcome] = useState(false);
+  const [editingShortcuts, setEditingShortcuts] = useState(false);
   const [sites, setSites] = useState<SiteTile[]>(() => {
     try {
       const raw = localStorage.getItem('nuvora_sites');
@@ -79,17 +95,16 @@ export const NewTabPage: React.FC = () => {
   const [scUrl, setScUrl] = useState('');
 
   useEffect(() => {
-    fetch('/api/settings')
-      .then((r) => r.json())
-      .then((cfg: AppSettings) => {
-        const merged = { ...DEFAULT_SETTINGS, ...cfg };
-        setSettings(merged);
-        if (cfg.onboarding_completed === false) {
+    nuvoraApi
+      .getSettings()
+      .then((cfg) => {
+        setSettings(cfg);
+        if (!mobile && cfg.onboarding_completed === false) {
           setShowWelcome(true);
         }
       })
       .catch(() => {});
-  }, []);
+  }, [mobile]);
 
   const fetchSuggestions = (q: string) => {
     if (!settings.autocomplete) {
@@ -97,9 +112,9 @@ export const NewTabPage: React.FC = () => {
       return;
     }
     const loadOnce = () => {
-      fetch(`/api/suggest?q=${encodeURIComponent(q)}`)
-        .then((r) => r.json())
-        .then((items: SuggestionItem[]) => setSuggestions(items || []))
+      nuvoraApi
+        .getSuggestions(q)
+        .then((items) => setSuggestions(items || []))
         .catch(() => {});
     };
     loadOnce();
@@ -112,14 +127,9 @@ export const NewTabPage: React.FC = () => {
   const completeOnboarding = async () => {
     setShowWelcome(false);
     try {
-      const latest: AppSettings = await fetch('/api/settings').then((r) => r.json());
-      const next = { ...DEFAULT_SETTINGS, ...latest, onboarding_completed: true };
-      setSettings(next);
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next),
-      });
+      const latest = await nuvoraApi.getSettings();
+      const updated = await nuvoraApi.completeOnboarding(latest);
+      setSettings(updated);
     } catch {}
   };
 
@@ -141,19 +151,19 @@ export const NewTabPage: React.FC = () => {
     const v = raw.trim();
     if (!v) return;
     if (/^(https?:\/\/|http:\/\/brows\.internal)/i.test(v)) {
-      window.location.href = v;
+      nuvoraApi.navigateToUrl(v);
       return;
     }
     if (v.startsWith('nuvora://') || v.startsWith('brows://')) {
       const page = v.replace(/^(nuvora|brows):\/\//i, '').replace(/\/+$/, '');
-      window.location.href = `http://brows.internal/${page || 'newtab'}`;
+      nuvoraApi.navigateToUrl(`http://brows.internal/${page || 'newtab'}`);
       return;
     }
     if (!/\s/.test(v) && (v.includes('.') || v.startsWith('localhost'))) {
-      window.location.href = /^https?:\/\//i.test(v) ? v : `https://${v}`;
+      nuvoraApi.navigateToUrl(/^https?:\/\//i.test(v) ? v : `https://${v}`);
     } else {
       const prefix = SEARCH_URLS[settings.search_engine] || SEARCH_URLS.google;
-      window.location.href = prefix + encodeURIComponent(v);
+      nuvoraApi.navigateToUrl(prefix + encodeURIComponent(v));
     }
   };
 
@@ -161,11 +171,13 @@ export const NewTabPage: React.FC = () => {
     setSearchFocused(false);
     if (item.command) {
       if (item.command === 'open:settings') {
-        window.location.href = 'http://brows.internal/settings';
+        nuvoraApi.navigateToUrl('http://brows.internal/settings');
       } else if (item.command === 'open:history') {
-        window.location.href = 'http://brows.internal/history';
+        nuvoraApi.navigateToUrl('http://brows.internal/history');
       } else if (item.command === 'open:bookmarks') {
-        window.location.href = 'http://brows.internal/bookmarks';
+        nuvoraApi.navigateToUrl('http://brows.internal/bookmarks');
+      } else if (item.command === 'open:downloads' || item.command === 'downloads') {
+        nuvoraApi.navigateToUrl('http://brows.internal/downloads');
       } else {
         navigateRawInput(item.value);
       }
@@ -187,12 +199,10 @@ export const NewTabPage: React.FC = () => {
     if (!suggestions.length) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      const next = (selIdx + 1) % suggestions.length;
-      setSelIdx(next);
+      setSelIdx((selIdx + 1) % suggestions.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      const next = selIdx <= 0 ? suggestions.length - 1 : selIdx - 1;
-      setSelIdx(next);
+      setSelIdx(selIdx <= 0 ? suggestions.length - 1 : selIdx - 1);
     } else if (e.key === 'Escape') {
       setSearchFocused(false);
       setSelIdx(-1);
@@ -225,7 +235,8 @@ export const NewTabPage: React.FC = () => {
 
   const activePreset = WALLPAPERS.find((w) => w.id === wp.val) || WALLPAPERS[0];
   const bgImage = wp.type === 'custom' && wp.val ? `url("${wp.val}")` : activePreset.img;
-  const wpLabel = wp.type === 'custom' && wp.val ? wp.name || 'Custom Background' : activePreset.name;
+  const wpLabel =
+    wp.type === 'custom' && wp.val ? wp.name || 'Custom Background' : activePreset.name;
 
   const blocked = settings.trackers_blocked || 0;
   const kb = blocked * 32;
@@ -236,6 +247,307 @@ export const NewTabPage: React.FC = () => {
   const isBlank = settings.newtab_shows === 'blank';
   const showDropdown = searchFocused && suggestions.length > 0;
 
+  // ---------------------------------------------------------------------------
+  // Adaptive Mobile Layout (Android)
+  // ---------------------------------------------------------------------------
+  if (mobile) {
+    return (
+      <div className="relative min-h-full w-full overflow-x-hidden bg-[#101115] text-[#f1f3f5] select-none flex flex-col justify-between px-4 py-4">
+        {!isBlank && (
+          <div
+            className="fixed inset-0 bg-cover bg-center transition-all duration-300 z-0 after:content-[''] after:absolute after:inset-0 after:bg-gradient-to-b after:from-[#090a0f]/60 after:via-[#0b0d13]/50 after:to-[#0a0b10]/90 pointer-events-none"
+            style={{ backgroundImage: bgImage }}
+          />
+        )}
+
+        {/* Top Bar: Wallpaper & Settings Controls */}
+        <div className="relative z-10 flex items-center justify-between">
+          <div className="text-[11.5px] font-medium text-white/60 px-2.5 py-1 rounded-full bg-black/25 backdrop-blur-md border border-white/8">
+            {wpLabel}
+          </div>
+          <div className="flex items-center gap-2">
+            {sites.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setEditingShortcuts((v) => !v)}
+                aria-label="Edit shortcuts"
+                className={`h-9 px-3 rounded-xl border backdrop-blur-md text-[12px] font-medium flex items-center gap-1.5 transition-colors ${
+                  editingShortcuts
+                    ? 'border-[#a5b4fc] bg-[#a5b4fc]/20 text-[#c7d2fe]'
+                    : 'border-white/12 bg-[#121318]/60 text-[#dfe2e8]'
+                }`}
+              >
+                <EditIcon className="w-3.5 h-3.5" />
+                <span>{editingShortcuts ? 'Done' : 'Edit'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDrawerOpen((o) => !o)}
+              aria-label="Customize background"
+              className="w-9 h-9 rounded-xl border border-white/12 bg-[#121318]/60 backdrop-blur-md text-[#dfe2e8] grid place-items-center"
+            >
+              <ImageIcon className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => nuvoraApi.navigateToUrl('http://brows.internal/settings')}
+              aria-label="Browser settings"
+              className="w-9 h-9 rounded-xl border border-white/12 bg-[#121318]/60 backdrop-blur-md text-[#dfe2e8] grid place-items-center"
+            >
+              <SettingsIcon className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Center Hero: Brand Logo, Search/Address Trigger, Quick Shortcuts, Suggested Sites */}
+        {!isBlank && (
+          <div className="relative z-10 my-auto py-5 flex flex-col items-center gap-5 max-w-[460px] w-full mx-auto">
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="flex items-center gap-2.5">
+                <img src="/logo.png" alt="Nuvora" className="w-9 h-9 object-contain drop-shadow" />
+                <span className="text-[24px] font-bold tracking-tight text-white">Nuvora</span>
+              </div>
+              <span className="text-[12px] font-medium tracking-wide text-[#a5b4fc]/90">
+                Explore Beyond.
+              </span>
+            </div>
+
+            {/* Search / Address Bar */}
+            <button
+              type="button"
+              onClick={() => {
+                if (onMobileOpenOmnibox) onMobileOpenOmnibox();
+              }}
+              className="w-full h-12 rounded-2xl bg-[#161820]/88 backdrop-blur-xl border border-white/14 active:border-[#a5b4fc] px-4 flex items-center gap-3 text-left shadow-[0_12px_32px_rgba(0,0,0,0.38)]"
+            >
+              <SearchIcon className="w-4 h-4 text-[#a5b4fc] shrink-0" />
+              <span className="flex-1 text-[14px] text-white/65 truncate">
+                Search or type a URL...
+              </span>
+            </button>
+
+            {/* Quick Shortcuts Grid */}
+            <div className="w-full grid grid-cols-4 gap-3 pt-1">
+              {sites.map((site, idx) => {
+                let host = '';
+                try {
+                  host = new URL(site.u).hostname;
+                } catch {}
+                return (
+                  <div
+                    key={`${site.u}-${idx}`}
+                    onClick={() => {
+                      if (!editingShortcuts) nuvoraApi.navigateToUrl(site.u);
+                    }}
+                    className="relative flex flex-col items-center gap-1.5 cursor-pointer"
+                  >
+                    <div className="w-[54px] h-[54px] rounded-2xl bg-[#181a22]/80 backdrop-blur-md border border-white/12 grid place-items-center active:scale-95 transition-transform">
+                      {host ? (
+                        <img
+                          src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`}
+                          alt=""
+                          className="w-6 h-6 rounded-[5px]"
+                        />
+                      ) : (
+                        <GlobeIcon className="w-5 h-5 text-white/70" />
+                      )}
+                    </div>
+                    <span className="text-[11.5px] text-white/90 truncate max-w-[74px]">
+                      {site.n}
+                    </span>
+
+                    {editingShortcuts && (
+                      <button
+                        type="button"
+                        aria-label={`Remove ${site.n}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          saveSites(sites.filter((_, i) => i !== idx));
+                        }}
+                        className="absolute -top-1.5 right-2 w-6 h-6 rounded-full bg-rose-500 text-white text-[13px] font-bold grid place-items-center shadow"
+                      >
+                        &times;
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              {sites.length < 11 && (
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(true)}
+                  className="flex flex-col items-center gap-1.5"
+                >
+                  <div className="w-[54px] h-[54px] rounded-2xl bg-[#181a22]/65 backdrop-blur-md border border-dashed border-white/20 grid place-items-center active:scale-95 transition-transform">
+                    <PlusIcon className="w-4 h-4 text-white/80" />
+                  </div>
+                  <span className="text-[11.5px] text-white/80">Add site</span>
+                </button>
+              )}
+            </div>
+
+            {/* Suggested Websites Strip */}
+            <div className="w-full pt-1">
+              <div className="text-[10.5px] font-semibold tracking-wider text-white/50 uppercase mb-2 px-1">
+                Suggested Websites
+              </div>
+              <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
+                {SUGGESTED_WEBSITES.map((s) => {
+                  const fav = getFaviconUrl(s.u);
+                  return (
+                    <button
+                      key={s.u}
+                      type="button"
+                      onClick={() => nuvoraApi.navigateToUrl(s.u)}
+                      className="h-9 px-3 rounded-xl bg-[#161820]/75 backdrop-blur-md border border-white/10 active:bg-white/15 flex items-center gap-2 shrink-0 text-[12px] text-white/90"
+                    >
+                      {fav && <img src={fav} alt="" className="w-3.5 h-3.5 rounded-sm" />}
+                      <span>{s.n}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Bottom Shields Stats Card */}
+        {!isBlank && (
+          <div className="relative z-10 max-w-[460px] w-full mx-auto bg-[#101218]/75 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-3 flex items-center justify-between">
+            <div>
+              <div className="text-[17px] font-semibold text-rose-400">
+                {blocked.toLocaleString()}
+              </div>
+              <div className="text-[10.5px] text-white/60">Ads &amp; trackers</div>
+            </div>
+            <div className="h-7 w-px bg-white/10" />
+            <div>
+              <div className="text-[17px] font-semibold text-[#a5b4fc]">{bwSaved}</div>
+              <div className="text-[10.5px] text-white/60">Data saved</div>
+            </div>
+            <div className="h-7 w-px bg-white/10" />
+            <div>
+              <div className="text-[17px] font-semibold text-gray-200">{timeSaved}</div>
+              <div className="text-[10.5px] text-white/60">Time saved</div>
+            </div>
+          </div>
+        )}
+
+        {/* Mobile Wallpaper Bottom Sheet */}
+        {drawerOpen && (
+          <div
+            onClick={() => setDrawerOpen(false)}
+            className="fixed inset-0 z-30 bg-black/60 flex flex-col justify-end"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[480px] mx-auto bg-[#161820] border-t border-white/15 rounded-t-3xl p-4 pb-6 shadow-2xl"
+            >
+              <div className="flex justify-between items-center mb-3 text-[14px] font-semibold">
+                <span>New Tab Wallpaper</span>
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  className="w-8 h-8 rounded-xl bg-white/5 grid place-items-center"
+                >
+                  <CloseIcon className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-2.5 mb-3.5">
+                {WALLPAPERS.map((w) => {
+                  const active = wp.type !== 'custom' && wp.val === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => saveWp({ type: 'preset', val: w.id })}
+                      style={{ backgroundImage: w.img }}
+                      className={`h-[64px] rounded-xl bg-cover bg-center relative overflow-hidden border-2 ${
+                        active ? 'border-[#a5b4fc]' : 'border-transparent'
+                      }`}
+                    >
+                      <span className="absolute inset-x-0 bottom-0 px-2 py-0.5 text-[10.5px] text-gray-100 bg-gradient-to-t from-black/80 to-transparent text-left">
+                        {w.name.split(' ')[0]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex gap-2">
+                <input
+                  value={customUrl}
+                  onChange={(e) => setCustomUrl(e.target.value)}
+                  placeholder="Custom image URL..."
+                  className="flex-1 h-10 rounded-xl border border-white/15 bg-black/30 text-white px-3 text-[12.5px] outline-none focus:border-[#a5b4fc]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const u = customUrl.trim();
+                    if (u) saveWp({ type: 'custom', val: u, name: 'Custom Image' });
+                  }}
+                  className="h-10 px-3.5 rounded-xl bg-[#a5b4fc] text-[#111318] font-semibold text-[12.5px]"
+                >
+                  Apply
+                </button>
+                <label className="h-10 px-3.5 rounded-xl border border-white/15 bg-white/8 text-gray-200 text-[12.5px] grid place-items-center cursor-pointer">
+                  Upload
+                  <input type="file" accept="image/*" hidden onChange={handleFileUpload} />
+                </label>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Add Shortcut Modal */}
+        {modalOpen && (
+          <div className="fixed inset-0 bg-black/65 z-30 grid place-items-center px-4">
+            <form
+              onSubmit={handleAddSite}
+              className="w-full max-w-[340px] bg-[#1a1c24] border border-[#2e313c] rounded-2xl p-4 flex flex-col gap-3"
+            >
+              <h4 className="text-[15px] font-semibold">Add Quick Shortcut</h4>
+              <input
+                value={scName}
+                onChange={(e) => setScName(e.target.value)}
+                placeholder="Name (e.g. YouTube)"
+                required
+                className="w-full h-10 rounded-xl border border-white/15 bg-black/30 text-white px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
+              />
+              <input
+                value={scUrl}
+                onChange={(e) => setScUrl(e.target.value)}
+                placeholder="URL (e.g. youtube.com)"
+                required
+                className="w-full h-10 rounded-xl border border-white/15 bg-black/30 text-white px-3 text-[13px] outline-none focus:border-[#a5b4fc]"
+              />
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="flex-1 h-10 rounded-xl border border-white/15 bg-white/6 text-gray-200 text-[13px]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 h-10 rounded-xl bg-[#a5b4fc] text-[#111318] font-semibold text-[13px]"
+                >
+                  Save
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Windows Desktop Layout (Preserved 100%)
+  // ---------------------------------------------------------------------------
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#101115] text-[#f1f3f5] select-none">
       {!isBlank && (
@@ -287,7 +599,9 @@ export const NewTabPage: React.FC = () => {
                         />
                       )}
                     </div>
-                    <span className="text-[11.5px] text-white/90 truncate max-w-[74px]">{site.n}</span>
+                    <span className="text-[11.5px] text-white/90 truncate max-w-[74px]">
+                      {site.n}
+                    </span>
                     <button
                       type="button"
                       title="Remove shortcut"
@@ -409,11 +723,15 @@ export const NewTabPage: React.FC = () => {
                   <div className="text-[11px] text-white/60 mt-0.5">Trackers &amp; ads blocked</div>
                 </div>
                 <div>
-                  <div className="text-[21px] font-semibold tracking-tight text-[#a5b4fc]">{bwSaved}</div>
+                  <div className="text-[21px] font-semibold tracking-tight text-[#a5b4fc]">
+                    {bwSaved}
+                  </div>
                   <div className="text-[11px] text-white/60 mt-0.5">Bandwidth saved</div>
                 </div>
                 <div>
-                  <div className="text-[21px] font-semibold tracking-tight text-gray-200">{timeSaved}</div>
+                  <div className="text-[21px] font-semibold tracking-tight text-gray-200">
+                    {timeSaved}
+                  </div>
                   <div className="text-[11px] text-white/60 mt-0.5">Time saved</div>
                 </div>
               </div>
@@ -535,9 +853,7 @@ export const NewTabPage: React.FC = () => {
         </div>
       )}
 
-      {showWelcome && (
-        <WelcomeModal mode="first-run" onComplete={completeOnboarding} />
-      )}
+      {showWelcome && <WelcomeModal mode="first-run" onComplete={completeOnboarding} />}
     </div>
   );
 };
