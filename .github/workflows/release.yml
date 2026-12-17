@@ -321,7 +321,7 @@ jobs:
             "1. Open this GitHub Release page on your Android phone."
             "2. Download **Nuvora-Android-$tag.apk** from the Assets section below."
             "3. Open the downloaded APK."
-            "4. If Android asks, allow installation from your browser or file manager (\"Install unknown apps\")."
+            "4. If Android asks, allow installation from your browser or file manager (`"Install unknown apps`")."
             "5. Complete installation and launch **Nuvora**."
             ""
             "> Android may show a warning for apps installed outside Google Play. This is normal for sideloaded APKs. Verify the SHA-256 checksum below before installing."
@@ -341,47 +341,157 @@ jobs:
           ) -join "`n"
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding UTF8
 
-                              # Never overwrite an existing published release. If it exists, only add missing Windows assets (idempotent retry-safe).
-          $existing = & gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            $assetNames = @(& gh release view $tag --json assets --jq '.assets[].name')
-            if ($LASTEXITCODE -ne 0) { throw "Failed to query existing release assets." }
-            $winNames = @((Split-Path -Leaf $installer), (Split-Path -Leaf $portable))
-            $toUpload = @()
-            foreach ($pair in @(@{Path=$installer; Name=(Split-Path -Leaf $installer)}, @{Path=$portable; Name=(Split-Path -Leaf $portable)})) {
-              if ($assetNames -contains $pair.Name) {
-                Write-Host "Release asset '$($pair.Name)' already exists on $tag; skipping upload (no overwrite)."
+          $workDir = Join-Path $env:RUNNER_TEMP ("nuvora-release-publish-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+          function Get-PublishedAssetSha256 {
+            param(
+              [string]$ReleaseTag,
+              [string]$AssetName,
+              [string]$DownloadRoot
+            )
+            $assetDir = Join-Path $DownloadRoot ("published-" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $assetDir -Force | Out-Null
+            $null = & gh release download $ReleaseTag --pattern $AssetName --dir $assetDir --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to download published asset '$AssetName' to verify its checksum."
+            }
+            $assetPath = Join-Path $assetDir $AssetName
+            if (-not (Test-Path -LiteralPath $assetPath)) {
+              throw "Published asset '$AssetName' was listed but could not be downloaded; refusing to invent a checksum from the local build."
+            }
+            $hash = ([string](Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash).ToLowerInvariant()
+            if ($hash -notmatch '^[0-9a-f]{64}$') {
+              throw "Could not compute a valid SHA-256 for published asset '$AssetName'."
+            }
+            return $hash
+          }
+
+          # Never overwrite an existing published release or binary asset.
+          $viewErrPath = Join-Path $workDir "release-view.err"
+          $previousErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          try {
+            $assetOutput = & gh release view $tag --json assets --jq '.assets[].name' 2> $viewErrPath
+            $viewExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $previousErrorAction
+          }
+          $releaseExists = $false
+          $assetNames = @()
+          if ($viewExit -eq 0) {
+            $releaseExists = $true
+            foreach ($assetLine in @($assetOutput)) {
+              $assetNameValue = ([string]$assetLine).Trim()
+              if ($assetNameValue -ne "") { $assetNames += $assetNameValue }
+            }
+          } else {
+            $viewErr = ""
+            if (Test-Path -LiteralPath $viewErrPath) {
+              $viewErr = [string](Get-Content -LiteralPath $viewErrPath -Raw)
+            }
+            if ($viewErr -notmatch '(?i)release not found|not found') {
+              throw "Failed to query release '$tag'; refusing to continue. $viewErr"
+            }
+          }
+
+          if ($releaseExists) {
+            $installerName = Split-Path -Leaf $installer
+            $portableName  = Split-Path -Leaf $portable
+            $shaAssetExists = $assetNames -ccontains "SHA256SUMS.txt"
+            $manifestLines = New-Object System.Collections.Generic.List[string]
+
+            if ($shaAssetExists) {
+              $sumsDownloadDir = Join-Path $workDir "existing-sums"
+              New-Item -ItemType Directory -Path $sumsDownloadDir -Force | Out-Null
+              & gh release download $tag --pattern "SHA256SUMS.txt" --dir $sumsDownloadDir --clobber
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to download existing SHA256SUMS.txt from release '$tag'; refusing to modify or overwrite the manifest."
+              }
+              $downloadedSums = Join-Path $sumsDownloadDir "SHA256SUMS.txt"
+              if (-not (Test-Path -LiteralPath $downloadedSums)) {
+                throw "Existing SHA256SUMS.txt asset was listed but could not be downloaded; refusing to continue."
+              }
+              foreach ($rawLine in @(Get-Content -LiteralPath $downloadedSums)) {
+                $line = ([string]$rawLine).Trim()
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                if ($line -notmatch '^([0-9a-fA-F]{64})[ \t]+\*?(.+)$') {
+                  throw "Malformed SHA256SUMS.txt entry encountered; refusing to modify manifest: '$line'"
+                }
+                $manifestLines.Add($line)
+              }
+            }
+
+            $uploads = New-Object System.Collections.Generic.List[string]
+            $manifestChanged = $false
+            foreach ($asset in @(
+                @{ Path = $installer; Name = $installerName },
+                @{ Path = $portable;  Name = $portableName }
+              )) {
+              $assetPath = [string]$asset.Path
+              $assetName = [string]$asset.Name
+              $isPublished = $assetNames -ccontains $assetName
+
+              $hasEntry = $false
+              foreach ($line in $manifestLines) {
+                $m = [regex]::Match($line, '^[0-9a-fA-F]{64}[ \t]+\*?(.+)$')
+                if ($m.Success -and $m.Groups[1].Value -ceq $assetName) {
+                  $hasEntry = $true
+                  break
+                }
+              }
+
+              if ($isPublished) {
+                if ($hasEntry) {
+                  Write-Host "Release asset '$assetName' already exists and its checksum is recorded; preserving existing checksum and skipping upload."
+                } else {
+                  Write-Host "Release asset '$assetName' already exists without checksum; computing SHA-256 from the published asset."
+                  $publishedHash = Get-PublishedAssetSha256 -ReleaseTag $tag -AssetName $assetName -DownloadRoot $workDir
+                  $manifestLines.Add("$publishedHash  $assetName")
+                  $manifestChanged = $true
+                }
               } else {
-                $toUpload += $pair.Path
+                $keptLines = New-Object System.Collections.Generic.List[string]
+                foreach ($line in $manifestLines) {
+                  $m = [regex]::Match($line, '^[0-9a-fA-F]{64}[ \t]+\*?(.+)$')
+                  if ($m.Success -and $m.Groups[1].Value -ceq $assetName) { continue }
+                  $keptLines.Add($line)
+                }
+                $manifestLines = $keptLines
+                $localHash = ([string](Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash).ToLowerInvariant()
+                if ($localHash -notmatch '^[0-9a-f]{64}$') {
+                  throw "Could not compute a valid SHA-256 for local asset '$assetName'."
+                }
+                $manifestLines.Add("$localHash  $assetName")
+                $uploads.Add($assetPath)
+                $manifestChanged = $true
               }
             }
-            # Merge SHA256SUMS.txt with any existing entries (e.g., Android APK) without dropping them.
-            # Note: SHA256SUMS.txt is the only asset updated in-place (content-merged); binary assets are never overwritten.
-            $tmpDir = Join-Path $env:RUNNER_TEMP "sums-merge"
-            New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-            $merged = Join-Path $tmpDir "SHA256SUMS-merged.txt"
-            $winLines = @(Get-Content -LiteralPath $sumsFile | Where-Object { $_.Trim() -ne "" })
-            $otherLines = @()
-            & gh release download $tag --pattern "SHA256SUMS.txt" --dir $tmpDir 2>$null
-            $dlPath = Join-Path $tmpDir "SHA256SUMS.txt"
-            if (Test-Path -LiteralPath $dlPath) {
-              foreach ($line in @(Get-Content -LiteralPath $dlPath)) {
-                $t = ([string]$line).Trim()
-                if ([string]::IsNullOrEmpty($t)) { continue }
-                $skip = $false
-                foreach ($wn in $winNames) { if ($t.EndsWith("  $wn") -or $t.EndsWith(" *$wn")) { $skip = $true } }
-                if (-not $skip) { $otherLines += $t }
+
+            $uploadPaths = @($uploads)
+            if ($uploadPaths.Count -gt 0) {
+              & gh release upload $tag @uploadPaths
+              if ($LASTEXITCODE -ne 0) { throw "Failed to upload Windows assets to existing release '$tag'." }
+            }
+
+            if ($manifestChanged) {
+              if ($manifestLines.Count -eq 0) {
+                throw "Refusing to upload an empty SHA256SUMS.txt manifest."
+              }
+              $manifestOut = Join-Path $workDir "SHA256SUMS.final.txt"
+              $manifestTmp = Join-Path $workDir "SHA256SUMS.final.tmp"
+              Set-Content -LiteralPath $manifestTmp -Value ($manifestLines -join "`n") -Encoding ASCII
+              Move-Item -LiteralPath $manifestTmp -Destination $manifestOut -Force
+              if ($shaAssetExists) {
+                & gh release upload $tag "$manifestOut#SHA256SUMS.txt" --clobber
+                if ($LASTEXITCODE -ne 0) { throw "Failed to update SHA256SUMS.txt on existing release '$tag'." }
+              } else {
+                & gh release upload $tag "$manifestOut#SHA256SUMS.txt"
+                if ($LASTEXITCODE -ne 0) { throw "Failed to upload SHA256SUMS.txt to existing release '$tag'." }
               }
             }
-            $all = @($otherLines + $winLines | Where-Object { $_ -and $_.Trim() -ne "" } | Select-Object -Unique)
-            Set-Content -LiteralPath $merged -Value ($all -join "`n") -Encoding ASCII
-            if ($toUpload.Count -gt 0) {
-              & gh release upload $tag @toUpload
-              if ($LASTEXITCODE -ne 0) { throw "Failed to upload Windows assets to existing release." }
-            }
-            & gh release upload $tag "$merged#SHA256SUMS.txt" --clobber
-            if ($LASTEXITCODE -ne 0) { throw "Failed to update SHA256SUMS.txt on existing release." }
-            Write-Host "Windows release assets ensured on $tag (no binaries overwritten; SHA256SUMS merged)."
+
+            Write-Host "Windows release assets ensured on $tag (no binaries overwritten; SHA256SUMS reconciled)."
           } else {
             $ghArgs = @(
               "release", "create", $tag,

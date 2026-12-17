@@ -205,27 +205,11 @@ jobs:
             exit 1
           fi
 
-      - name: Configure production keystore (release tags only)
-        if: steps.version.outputs.is_release == 'true'
-        id: keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.NUVORA_KEYSTORE_BASE64 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          KEYSTORE_FILE="$RUNNER_TEMP/nuvora-release.jks"
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
-          if [ ! -s "$KEYSTORE_FILE" ]; then
-            echo "::error::Decoded keystore is empty. Check NUVORA_KEYSTORE_BASE64." >&2
-            exit 1
-          fi
-          echo "NUVORA_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-          echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
-
       - name: Build signed Android Release APK (with retry for transient dependency 429)
         if: steps.version.outputs.is_release == 'true'
         working-directory: android
         env:
+          KEYSTORE_B64: ${{ secrets.NUVORA_KEYSTORE_BASE64 }}
           NUVORA_KEYSTORE_PASSWORD: ${{ secrets.NUVORA_KEYSTORE_PASSWORD }}
           NUVORA_KEY_ALIAS: ${{ secrets.NUVORA_KEY_ALIAS }}
           NUVORA_KEY_PASSWORD: ${{ secrets.NUVORA_KEY_PASSWORD }}
@@ -233,6 +217,25 @@ jobs:
           NUVORA_RELEASE_VERSION: ${{ steps.version.outputs.semver }}
         shell: bash
         run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::error::Missing required secret NUVORA_KEYSTORE_BASE64." >&2
+            exit 1
+          fi
+          KEYSTORE_FILE="$(mktemp "$RUNNER_TEMP/nuvora-release.XXXXXX")"
+          cleanup_keystore() { rm -f -- "$KEYSTORE_FILE"; }
+          trap cleanup_keystore EXIT
+          chmod 600 "$KEYSTORE_FILE"
+          if ! printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"; then
+            echo "::error::Failed to decode NUVORA_KEYSTORE_BASE64." >&2
+            exit 1
+          fi
+          chmod 600 "$KEYSTORE_FILE"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::Decoded keystore is empty. Check NUVORA_KEYSTORE_BASE64." >&2
+            exit 1
+          fi
+          export NUVORA_KEYSTORE_PATH="$KEYSTORE_FILE"
           set +e
           for attempt in 1 2 3; do
             echo "::group::Gradle assembleRelease attempt $attempt"
@@ -290,11 +293,6 @@ jobs:
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "sums_path=$OUT_DIR/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
 
-      - name: Cleanup temporary keystore
-        if: always() && steps.keystore.outputs.keystore_path != ''
-        shell: bash
-        run: rm -f "${{ steps.keystore.outputs.keystore_path }}"
-
       - name: Upload Nuvora Debug APK artifact (non-release builds)
         if: steps.version.outputs.is_release != 'true'
         uses: actions/upload-artifact@v4
@@ -323,41 +321,70 @@ jobs:
           APK_NAME="${{ steps.package.outputs.apk_name }}"
           SUMS_PATH="${{ steps.package.outputs.sums_path }}"
 
-          # Idempotent + no-overwrite: never replace an existing APK asset.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            EXISTING_ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
-            APK_EXISTS=false
-            if echo "$EXISTING_ASSETS" | grep -Fxq "$APK_NAME"; then
-              APK_EXISTS=true
-              echo "Release asset '$APK_NAME' already exists on $TAG; skipping APK upload (no overwrite)."
-            fi
-            # Coexist with Windows SHA256SUMS.txt: merge if present, otherwise upload ours.
-            SUMS_DIR="$RUNNER_TEMP/sums"
-            mkdir -p "$SUMS_DIR"
-            EXISTING_SUMS="$SUMS_DIR/SHA256SUMS.txt"
-            MERGED_SUMS="$SUMS_DIR/SHA256SUMS.merged.txt"
-            if gh release download "$TAG" --pattern "SHA256SUMS.txt" --dir "$SUMS_DIR" --clobber >/dev/null 2>&1 && [ -f "$EXISTING_SUMS" ]; then
-              # Remove any previous entry for this APK name, then append current Android checksum.
-              grep -v "  ${APK_NAME}$" "$EXISTING_SUMS" > "$MERGED_SUMS" || true
-              cat "$SUMS_PATH" >> "$MERGED_SUMS"
-              awk 'NF' "$MERGED_SUMS" > "$MERGED_SUMS.clean"
-              mv "$MERGED_SUMS.clean" "$MERGED_SUMS"
-              if [ "$APK_EXISTS" != "true" ]; then
-                gh release upload "$TAG" "$APK_PATH"
+          WORK_DIR="$(mktemp -d "$RUNNER_TEMP/android-release-publish.XXXXXX")"
+          trap 'rm -rf -- "$WORK_DIR"' EXIT
+
+          validate_manifest() {
+            local manifest="$1"
+            local line
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
+              [[ -z "${line//[[:space:]]/}" ]] && continue
+              if ! [[ "$line" =~ ^[0-9a-fA-F]{64}[[:space:]]+\*?.+$ ]]; then
+                echo "::error::Malformed SHA256SUMS.txt entry encountered; refusing to modify manifest." >&2
+                return 1
               fi
-              # SHA256SUMS.txt is the only asset updated in-place (content-merged); APK binaries are never overwritten.
-              gh release upload "$TAG" "$MERGED_SUMS#SHA256SUMS.txt" --clobber
-            else
-              if [ "$APK_EXISTS" != "true" ]; then
-                gh release upload "$TAG" "$APK_PATH" "$SUMS_PATH"
-              else
-                echo "APK exists and no SHA256SUMS.txt found; uploading checksums only."
-                gh release upload "$TAG" "$SUMS_PATH" --clobber
+            done < "$manifest"
+          }
+
+          manifest_has_entry() {
+            local manifest="$1"
+            local target="$2"
+            local line fname
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
+              [[ -z "${line//[[:space:]]/}" ]] && continue
+              if [[ "$line" =~ ^[0-9a-fA-F]{64}[[:space:]]+\*?(.+)$ ]]; then
+                fname="${BASH_REMATCH[1]}"
+                if [ "$fname" = "$target" ]; then return 0; fi
               fi
-            fi
+            done < "$manifest"
+            return 1
+          }
+
+          strip_manifest_entry() {
+            local src="$1"
+            local target="$2"
+            local dst="$3"
+            local line fname
+            : > "$dst"
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
+              [[ -z "${line//[[:space:]]/}" ]] && continue
+              if [[ "$line" =~ ^[0-9a-fA-F]{64}[[:space:]]+\*?(.+)$ ]]; then
+                fname="${BASH_REMATCH[1]}"
+                if [ "$fname" = "$target" ]; then continue; fi
+              fi
+              printf '%s\n' "$line" >> "$dst"
+            done < "$src"
+          }
+
+          asset_exists() { grep -Fxq -- "$1" "$WORK_DIR/assets.txt"; }
+
+          RELEASE_EXISTS=false
+          if gh release view "$TAG" --json assets --jq '.assets[].name' > "$WORK_DIR/assets.txt" 2> "$WORK_DIR/view.err"; then
+            RELEASE_EXISTS=true
           else
+            if ! grep -Eqi 'release not found|not found' "$WORK_DIR/view.err"; then
+              echo "::error::Failed to query GitHub Release $TAG; refusing to continue." >&2
+              cat "$WORK_DIR/view.err" >&2 || true
+              exit 1
+            fi
+          fi
+
+          if [ "$RELEASE_EXISTS" != "true" ]; then
             # Release doesn't exist yet (Windows workflow may still be running). Create it with Android assets.
-            # This does NOT overwrite an existing release (we checked above).
+            # This does NOT overwrite an existing release (we verified it was not found above).
             NOTES_FILE="$RUNNER_TEMP/android-release-notes.md"
             cat > "$NOTES_FILE" <<EOF
           # Nuvora ${TAG} — Explore Beyond.
@@ -395,7 +422,101 @@ jobs:
           EOF
             PRERELEASE_FLAG=""
             if [[ "$TAG" == *-* ]]; then PRERELEASE_FLAG="--prerelease"; fi
-            gh release create "$TAG" "$APK_PATH" "$SUMS_PATH" --title "Nuvora $TAG" --notes-file "$NOTES_FILE" $PRERELEASE_FLAG
+            if ! gh release create "$TAG" "$APK_PATH" "$SUMS_PATH" --title "Nuvora $TAG" --notes-file "$NOTES_FILE" $PRERELEASE_FLAG; then
+              echo "::error::Failed to create release $TAG." >&2
+              exit 1
+            fi
+            echo "Published $APK_NAME to release $TAG"
+            exit 0
+          fi
+
+          SHA_EXISTS=false
+          APK_EXISTS=false
+          if asset_exists "SHA256SUMS.txt"; then SHA_EXISTS=true; fi
+          if asset_exists "$APK_NAME"; then APK_EXISTS=true; fi
+
+          MANIFEST="$WORK_DIR/SHA256SUMS.staged.txt"
+          : > "$MANIFEST"
+          if [ "$SHA_EXISTS" = true ]; then
+            SUMS_DL_DIR="$WORK_DIR/existing-sums"
+            mkdir -p "$SUMS_DL_DIR"
+            if ! gh release download "$TAG" --pattern "SHA256SUMS.txt" --dir "$SUMS_DL_DIR" --clobber; then
+              echo "::error::Failed to download existing SHA256SUMS.txt from release $TAG; refusing to modify or overwrite the manifest." >&2
+              exit 1
+            fi
+            if [ ! -f "$SUMS_DL_DIR/SHA256SUMS.txt" ]; then
+              echo "::error::Existing SHA256SUMS.txt asset was listed but could not be downloaded; refusing to continue." >&2
+              exit 1
+            fi
+            cp "$SUMS_DL_DIR/SHA256SUMS.txt" "$MANIFEST"
+            validate_manifest "$MANIFEST"
+          fi
+
+          MANIFEST_CHANGED=false
+          UPLOAD_APK=false
+          if [ "$APK_EXISTS" = true ]; then
+            if manifest_has_entry "$MANIFEST" "$APK_NAME"; then
+              echo "Release asset '$APK_NAME' already exists and its checksum is recorded; preserving existing checksum and skipping upload."
+            else
+              echo "Release asset '$APK_NAME' already exists without checksum; computing SHA-256 from the published asset."
+              PUBLISHED_DIR="$WORK_DIR/published-apk"
+              mkdir -p "$PUBLISHED_DIR"
+              if ! gh release download "$TAG" --pattern "$APK_NAME" --dir "$PUBLISHED_DIR" --clobber; then
+                echo "::error::Failed to download published asset '$APK_NAME' to verify its checksum." >&2
+                exit 1
+              fi
+              if [ ! -f "$PUBLISHED_DIR/$APK_NAME" ]; then
+                echo "::error::Published asset '$APK_NAME' was listed but could not be downloaded; refusing to invent a checksum from the local build." >&2
+                exit 1
+              fi
+              PUBLISHED_HASH="$(sha256sum "$PUBLISHED_DIR/$APK_NAME" | awk '{print $1}')"
+              if ! [[ "$PUBLISHED_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "::error::Could not compute a valid SHA-256 for published asset '$APK_NAME'." >&2
+                exit 1
+              fi
+              printf '%s  %s\n' "$PUBLISHED_HASH" "$APK_NAME" >> "$MANIFEST"
+              MANIFEST_CHANGED=true
+            fi
+          else
+            strip_manifest_entry "$MANIFEST" "$APK_NAME" "$WORK_DIR/SHA256SUMS.next.txt"
+            LOCAL_HASH="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+            if ! [[ "$LOCAL_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not compute a valid SHA-256 for local APK." >&2
+              exit 1
+            fi
+            printf '%s  %s\n' "$LOCAL_HASH" "$APK_NAME" >> "$WORK_DIR/SHA256SUMS.next.txt"
+            mv "$WORK_DIR/SHA256SUMS.next.txt" "$MANIFEST"
+            MANIFEST_CHANGED=true
+            UPLOAD_APK=true
+          fi
+
+          if [ "$UPLOAD_APK" = true ]; then
+            if ! gh release upload "$TAG" "$APK_PATH"; then
+              echo "::error::Failed to upload $APK_NAME to release $TAG." >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$MANIFEST_CHANGED" = true ]; then
+            validate_manifest "$MANIFEST"
+            FINAL_MANIFEST="$WORK_DIR/SHA256SUMS.final.txt"
+            cp "$MANIFEST" "$FINAL_MANIFEST.tmp"
+            mv "$FINAL_MANIFEST.tmp" "$FINAL_MANIFEST"
+            if [ ! -s "$FINAL_MANIFEST" ]; then
+              echo "::error::Refusing to upload an empty SHA256SUMS.txt manifest." >&2
+              exit 1
+            fi
+            if [ "$SHA_EXISTS" = true ]; then
+              if ! gh release upload "$TAG" "$FINAL_MANIFEST#SHA256SUMS.txt" --clobber; then
+                echo "::error::Failed to update SHA256SUMS.txt on release $TAG." >&2
+                exit 1
+              fi
+            else
+              if ! gh release upload "$TAG" "$FINAL_MANIFEST#SHA256SUMS.txt"; then
+                echo "::error::Failed to upload SHA256SUMS.txt to release $TAG." >&2
+                exit 1
+              fi
+            fi
           fi
 
           echo "Published $APK_NAME to release $TAG"
