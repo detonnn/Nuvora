@@ -9,6 +9,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use url::Url;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SuggestionItem {
@@ -226,6 +227,81 @@ fn looks_like_url(q: &str) -> bool {
     s.contains('.') && !s.ends_with('.')
 }
 
+/// Awal kata cocok dengan host (tanpa www), judul, atau URL penuh.
+fn prefix_match(q_low: &str, url: &str, title: &str) -> bool {
+    if q_low.chars().count() < 2 {
+        return false;
+    }
+    let host = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    host.starts_with(q_low)
+        || title.to_ascii_lowercase().starts_with(q_low)
+        || url.to_ascii_lowercase().starts_with(q_low)
+}
+
+/// URL history/bookmark yang prefix-nya cocok, dipilih dari jumlah kunjungan (tie: terbaru).
+fn top_url_candidate(q_low: &str, settings: &AppSettings, storage: &Storage) -> Option<SuggestionItem> {
+    if q_low.chars().count() < 2 {
+        return None;
+    }
+    let mut counts: HashMap<String, (i64, i64, SuggestionItem)> = HashMap::new();
+
+    if settings.ac_history {
+        for h in storage.list_history(400) {
+            if omnibox::is_search_result_url(&h.url) || !prefix_match(q_low, &h.url, &h.title) {
+                continue;
+            }
+            let title = if h.title.is_empty() { h.url.clone() } else { h.title };
+            let entry = counts.entry(h.url.clone()).or_insert_with(|| {
+                (
+                    0,
+                    0,
+                    SuggestionItem {
+                        kind: "history",
+                        title,
+                        subtitle: h.url.clone(),
+                        value: h.url.clone(),
+                        command: None,
+                    },
+                )
+            });
+            entry.0 += 1;
+            entry.1 = entry.1.max(h.visited_at);
+        }
+    }
+
+    if settings.ac_bookmarks {
+        for b in storage.search_bookmarks(q_low, 20) {
+            if omnibox::is_search_result_url(&b.url) || !prefix_match(q_low, &b.url, &b.title) {
+                continue;
+            }
+            let title = if b.title.is_empty() { b.url.clone() } else { b.title };
+            counts
+                .entry(b.url.clone())
+                .or_insert((
+                    0,
+                    0,
+                    SuggestionItem {
+                        kind: "bookmark",
+                        title,
+                        subtitle: format!("Bookmark • {}", b.url),
+                        value: b.url.clone(),
+                        command: None,
+                    },
+                ))
+                .0 += 5;
+        }
+    }
+
+    counts
+        .into_values()
+        .max_by_key(|(visits, recency, _)| (*visits, *recency))
+        .map(|(_, _, item)| item)
+}
+
 pub fn build_suggestions(
     raw_query: &str,
     settings: &AppSettings,
@@ -259,8 +335,11 @@ pub fn build_suggestions(
             }
         }
         if settings.ac_history && out.len() < 4 {
-            for h in storage.search_history_distinct("", 4 - out.len()) {
-                if seen_urls.insert(h.url.clone()) {
+            for h in storage.search_history_distinct("", 8) {
+                if out.len() >= 4 {
+                    break;
+                }
+                if !omnibox::is_search_result_url(&h.url) && seen_urls.insert(h.url.clone()) {
                     out.push(SuggestionItem {
                         kind: "history",
                         title: if h.title.is_empty() { h.url.clone() } else { h.title },
@@ -288,7 +367,7 @@ pub fn build_suggestions(
         return out;
     }
 
-    // 1. Primary direct row (Search or direct URL navigation)
+    // 1. Explicit URL navigates as-is, then frequent prefix match, then search.
     if looks_like_url(q) {
         let resolved = omnibox::resolve_with_engine(q, &settings.search_engine);
         seen_urls.insert(resolved.clone());
@@ -299,6 +378,9 @@ pub fn build_suggestions(
             value: resolved,
             command: None,
         });
+    } else if let Some(item) = top_url_candidate(&q_low, settings, storage) {
+        seen_urls.insert(item.value.clone());
+        out.push(item);
     } else {
         seen_queries.insert(q_low.clone());
         out.push(SuggestionItem {
@@ -367,11 +449,11 @@ pub fn build_suggestions(
 
     // 5. Matching Browsing History
     if settings.ac_history && out.len() < 7 {
-        for h in storage.search_history_distinct(&q_low, 2) {
+        for h in storage.search_history_distinct(&q_low, 6) {
             if out.len() >= 7 {
                 break;
             }
-            if seen_urls.insert(h.url.clone()) {
+            if !omnibox::is_search_result_url(&h.url) && seen_urls.insert(h.url.clone()) {
                 out.push(SuggestionItem {
                     kind: "history",
                     title: if h.title.is_empty() { h.url.clone() } else { h.title },
@@ -419,13 +501,48 @@ mod tests {
 
         let items = build_suggestions("metropolis", &cfg, &store, &cache);
         assert!(!items.is_empty());
-        assert_eq!(items[0].kind, "search");
-        assert_eq!(items[0].title, "metropolis");
-        assert!(items.iter().any(|i| i.kind == "bookmark" && i.title == "Metropolis Guide"));
+        assert_eq!(items[0].kind, "bookmark");
+        assert_eq!(items[0].title, "Metropolis Guide");
 
         let cmd_items = build_suggestions("pengaturan", &cfg, &store, &cache);
         assert!(cmd_items
             .iter()
             .any(|i| i.kind == "command" && i.command.as_deref() == Some("open:settings")));
+    }
+
+    #[test]
+    fn frequent_prefix_history_suggestion_wins_index_zero() {
+        let store = Storage::in_memory().unwrap();
+        for _ in 0..3 {
+            store
+                .add_history("https://github.com/detonnn/Nuvora", "Nuvora GitHub")
+                .unwrap();
+        }
+        store.add_history("https://gitlab.com/other", "Other").unwrap();
+        let cache = SuggestCache::new();
+        let cfg = AppSettings::default();
+
+        let items = build_suggestions("git", &cfg, &store, &cache);
+        assert_eq!(items[0].kind, "history");
+        assert_eq!(items[0].value, "https://github.com/detonnn/Nuvora");
+        assert_eq!(items.iter().filter(|i| i.value == items[0].value).count(), 1);
+    }
+
+    #[test]
+    fn search_result_history_is_not_suggested_as_url() {
+        let store = Storage::in_memory().unwrap();
+        store
+            .add_history(
+                "https://www.google.com/search?q=rust+browser",
+                "rust browser - Google Search",
+            )
+            .unwrap();
+        let cache = SuggestCache::new();
+        let cfg = AppSettings::default();
+
+        let items = build_suggestions("rust", &cfg, &store, &cache);
+        assert!(items.iter().all(|i| !omnibox::is_search_result_url(&i.value)));
+        assert_eq!(items[0].kind, "search");
+        assert_eq!(items[0].title, "rust");
     }
 }

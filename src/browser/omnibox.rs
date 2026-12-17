@@ -30,6 +30,28 @@ pub fn search_prefix(engine: &str) -> &'static str {
     }
 }
 
+/// Halaman hasil pencarian engine; ditapis dari saran history biasa agar tidak duplikat opsi "Search with ...".
+pub fn is_search_result_url(url: &str) -> bool {
+    let Ok(u) = Url::parse(url) else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+    let is_engine = host == "google.com"
+        || host.ends_with(".google.com")
+        || host == "duckduckgo.com"
+        || host.ends_with(".duckduckgo.com")
+        || host == "bing.com"
+        || host.ends_with(".bing.com")
+        || host == "search.brave.com";
+    if !is_engine {
+        return false;
+    }
+    let has_q = u.query().map_or(false, |qs| {
+        url::form_urlencoded::parse(qs.as_bytes()).any(|(k, _)| k == "q")
+    });
+    has_q && (u.path() == "/search" || u.path() == "/")
+}
+
 pub fn resolve_input(input: &str) -> String {
     resolve_with_engine(input, "google")
 }
@@ -91,5 +113,15 @@ mod tests {
         assert_eq!(resolve_input("hello"), "https://www.google.com/search?q=hello");
         assert_eq!(resolve_with_engine("rust", "duckduckgo"), "https://duckduckgo.com/?q=rust");
         assert_eq!(resolve_input("  "), HOME);
+    }
+
+    #[test]
+    fn detects_search_result_urls() {
+        assert!(is_search_result_url("https://www.google.com/search?q=rust+browser"));
+        assert!(is_search_result_url("https://duckduckgo.com/?q=rust"));
+        assert!(is_search_result_url("https://search.brave.com/search?q=rust"));
+        assert!(is_search_result_url("https://www.bing.com/search?q=rust"));
+        assert!(!is_search_result_url("https://github.com/detonnn/Nuvora"));
+        assert!(!is_search_result_url("https://www.google.com/"));
     }
 }

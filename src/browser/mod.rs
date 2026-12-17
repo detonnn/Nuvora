@@ -1745,11 +1745,9 @@ impl Browser {
                 self.execute_omnibox_choice(index);
             }
             UiCommand::OmniboxAccept { fallback } => {
-                if self.omni_open && !self.omni_items.is_empty() {
+                if self.omni_open {
                     let idx = self.omni_selected.max(0) as usize;
-                    if idx < self.omni_items.len()
-                        && (idx > 0 || self.omni_items[0].command.is_some())
-                    {
+                    if idx < self.omni_items.len() {
                         self.execute_omnibox_choice(idx);
                         return;
                     }
