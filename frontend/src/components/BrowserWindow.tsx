@@ -5,15 +5,22 @@ import { TabBar } from './TabBar';
 import { NavigationBar } from './NavigationBar';
 import { BookmarkBar } from './BookmarkBar';
 import { BrowserContent } from './BrowserContent';
+import { DownloadIcon } from './Icons';
 
 interface BrowserWindowProps {
   verticalPaneOnly?: boolean;
 }
 
+type Fly = { id: number; x: number; y: number; tx: number; ty: number };
+
 export const BrowserWindow: React.FC<BrowserWindowProps> = ({ verticalPaneOnly = false }) => {
   const state = useBrowserState();
   const [closingIds, setClosingIds] = useState<Set<number>>(new Set());
+  const [flies, setFlies] = useState<Fly[]>([]);
   const stateRef = useRef(state);
+  const pointerRef = useRef({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
+  const seenDownloadsRef = useRef<Set<number>>(new Set());
+  const downloadsReadyRef = useRef(false);
   stateRef.current = state;
 
   const requestCloseTab = useCallback((id: number | null) => {
@@ -43,6 +50,41 @@ export const BrowserWindow: React.FC<BrowserWindowProps> = ({ verticalPaneOnly =
   useEffect(() => {
     window.animateClose = (id: number) => requestCloseTab(id);
   }, [requestCloseTab]);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => { pointerRef.current = { x: e.clientX, y: e.clientY, t: performance.now() } as any; };
+    window.addEventListener('mousemove', onMove);
+    return () => window.removeEventListener('mousemove', onMove);
+  }, []);
+
+  useEffect(() => {
+    const ids = (state.downloads || []).map((d) => d.id);
+    if (!downloadsReadyRef.current) {
+      ids.forEach((id) => seenDownloadsRef.current.add(id));
+      downloadsReadyRef.current = true;
+      return;
+    }
+    const fresh = ids.filter((id) => !seenDownloadsRef.current.has(id));
+    if (fresh.length === 0) return;
+    fresh.forEach((id) => seenDownloadsRef.current.add(id));
+    const target = document.getElementById('nv-download-btn')?.getBoundingClientRect();
+    const tx = target ? target.left + target.width / 2 : window.innerWidth - 120;
+    const ty = target ? target.top + target.height / 2 : 60;
+    const from = pointerRef.current;
+    const recent = performance.now() - (pointerRef.current as any).t < 1500;
+    const x = recent ? from.x : window.innerWidth * 0.55;
+    const y = recent ? from.y : window.innerHeight * 0.45;
+    setFlies((prev) => [...prev, ...fresh.map((id) => ({ id, x, y, tx, ty }))]);
+    const timers = fresh.map((id) => window.setTimeout(() => {
+      setFlies((prev) => prev.filter((f) => f.id !== id));
+      const btn = document.getElementById('nv-download-btn');
+      btn?.classList.remove('nv-dl-land');
+      void btn?.offsetWidth;
+      btn?.classList.add('nv-dl-land');
+      window.setTimeout(() => btn?.classList.remove('nv-dl-land'), 450);
+    }, 700));
+    return () => timers.forEach((t) => window.clearTimeout(t));
+  }, [state.downloads]);
 
   // Global mouse, wheel (Ctrl+Scroll zoom), and keyboard shortcuts on the Chrome surface
   useEffect(() => {
@@ -201,6 +243,17 @@ export const BrowserWindow: React.FC<BrowserWindowProps> = ({ verticalPaneOnly =
 
   return (
     <div className={`flex flex-col h-screen overflow-hidden ${themeClass}`}>
+      <div className="pointer-events-none fixed inset-0 z-[999]">
+        {flies.map((f) => (
+          <div
+            key={f.id}
+            className="nv-dl-fly absolute text-[var(--nv-fg-muted)]"
+            style={{ left: f.x, top: f.y, ['--dx' as any]: `${f.tx - f.x}px`, ['--dy' as any]: `${f.ty - f.y}px` }}
+          >
+            <DownloadIcon className="w-4 h-4" />
+          </div>
+        ))}
+      </div>
       <TitleBar
         tabs={state.tabs}
         activeId={state.active}

@@ -62,6 +62,7 @@ const INITIAL_STATE: BrowserState = {
   zoom: 100,
   bookmarked: false,
   bookmarks: [],
+  downloads: [],
   show_bookmarks_bar: true,
   menu_open: false,
   maximized: false,

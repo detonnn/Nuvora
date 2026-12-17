@@ -8,6 +8,7 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   CloseIcon,
+  DownloadIcon,
   HomeIcon,
   MenuIcon,
   PrivateIcon,
@@ -51,6 +52,19 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({ state }) => {
     if (isInteractiveCaptionElement(ev.target)) return;
     sendCommand({ type: 'Window', action: 'max' });
   };
+
+  const activeDownloads = (state.downloads || []).filter(
+    (d) => d.status === 'running' || d.status === 'pending'
+  );
+  const activeDownload = activeDownloads[0];
+  const hasActiveDownload = activeDownloads.length > 0;
+  const downloadPct =
+    activeDownload && activeDownload.bytes_total > 0
+      ? Math.min(
+          100,
+          Math.round(((activeDownload.bytes_downloaded || 0) / activeDownload.bytes_total) * 100)
+        )
+      : null;
 
   return (
     <nav
@@ -109,6 +123,48 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({ state }) => {
         zoom={state.zoom}
         settings={settings}
       />
+
+      <button
+        type="button"
+        id="nv-download-btn"
+        onClick={() => sendCommand({ type: 'Downloads' })}
+        title={
+          hasActiveDownload
+            ? `Downloading${downloadPct !== null ? ` ${downloadPct}%` : ''} (Ctrl+J)`
+            : 'Downloads (Ctrl+J)'
+        }
+        className={`relative w-[30px] h-[30px] rounded-[7px] grid place-items-center shrink-0 transition-colors ${
+          hasActiveDownload
+            ? 'text-[var(--nv-fg)]'
+            : 'text-[var(--nv-fg-muted)] hover:bg-[var(--nv-hover)] hover:text-[var(--nv-fg)]'
+        }`}
+      >
+        <DownloadIcon
+          className={`w-[15px] h-[15px] transition-transform ${hasActiveDownload ? 'nv-dl-bounce' : ''}`}
+        />
+        {hasActiveDownload && (
+          <svg
+            className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none"
+            viewBox="0 0 30 30"
+          >
+            <circle cx="15" cy="15" r="12.5" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeWidth="1.5" />
+            {downloadPct !== null ? (
+              <circle
+                cx="15" cy="15" r="12.5" fill="none" stroke="currentColor" strokeOpacity="0.75" strokeWidth="1.5" strokeLinecap="round"
+                strokeDasharray={`${(downloadPct / 100) * (2 * Math.PI * 12.5)} ${2 * Math.PI * 12.5}`}
+                className="transition-all duration-300"
+              />
+            ) : (
+              <circle
+                cx="15" cy="15" r="12.5" fill="none" stroke="currentColor" strokeOpacity="0.65" strokeWidth="1.5" strokeLinecap="round"
+                strokeDasharray={`${(2 * Math.PI * 12.5) * 0.2} ${(2 * Math.PI * 12.5) * 0.8}`}
+                className="nv-dl-spin"
+                style={{ transformOrigin: '15px 15px' }}
+              />
+            )}
+          </svg>
+        )}
+      </button>
 
       <button
         type="button"

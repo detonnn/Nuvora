@@ -27,11 +27,9 @@ window.addEventListener('mouseup',e=>{{
   if(e.button===3){{e.preventDefault();send('back');}}
   else if(e.button===4){{e.preventDefault();send('fwd');}}
 }},true);
-let wAcc=0,wTs=0;
+let wAcc=0,wTs=0,zoomWheel=null;
 window.addEventListener('wheel',e=>{{
   if(!e.ctrlKey)return;
-  e.preventDefault();
-  e.stopPropagation();
   const now=performance.now();
   if(now-wTs>250)wAcc=0;
   wTs=now;
@@ -40,7 +38,21 @@ window.addEventListener('wheel',e=>{{
     send(wAcc<0?'zoom:in':'zoom:out');
     wAcc=0;
   }}
-}},{{passive:false,capture:true}});
+}},{{passive:true,capture:true}});
+// Non-passive wheel listener would force every scroll through the busy main thread.
+// Only install it while Ctrl is held, to keep native Ctrl+wheel zoom from scrolling.
+window.addEventListener('keydown',e=>{{
+  if(e.key==='Control'&&!zoomWheel){{
+    zoomWheel=ev=>{{if(ev.ctrlKey)ev.preventDefault();}};
+    window.addEventListener('wheel',zoomWheel,{{passive:false,capture:true}});
+  }}
+}},true);
+window.addEventListener('keyup',e=>{{
+  if(e.key==='Control'&&zoomWheel){{
+    window.removeEventListener('wheel',zoomWheel,true);
+    zoomWheel=null;
+  }}
+}},true);
 window.addEventListener('keydown',e=>{{
   const k=(e.key||'').toLowerCase();
   const c=e.code||'';
@@ -523,6 +535,7 @@ mod tests {
         assert!(js.contains("ytInitialPlayerResponse"));
         assert!(js.contains("ytd-ad-slot-renderer"));
         assert!(js.contains("cosmetic:dom:"));
+        assert!(js.contains("{passive:true,capture:true}"));
     }
 }
 

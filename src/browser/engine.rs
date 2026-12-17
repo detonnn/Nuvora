@@ -13,12 +13,13 @@ use wry::WebView;
 
 #[cfg(target_os = "windows")]
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
     HistoryChangedEventHandler, Microsoft::Web::WebView2::Win32::*, NavigationStartingEventHandler,
-    WebResourceRequestedEventHandler,
+    StateChangedEventHandler, WebResourceRequestedEventHandler,
 };
 #[cfg(target_os = "windows")]
-use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::core::{Interface, BOOL, HSTRING, PWSTR};
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 #[cfg(target_os = "windows")]
@@ -209,6 +210,59 @@ pub fn attach_accelerator_shortcuts(
 ) {
 }
 
+#[cfg(target_os = "windows")]
+static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(target_os = "windows")]
+fn emit_download_update(
+    op: &ICoreWebView2DownloadOperation,
+    id: u64,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    unsafe {
+        let mut bytes = 0i64;
+        let _ = op.BytesReceived(&mut bytes);
+        let mut total = 0i64;
+        let _ = op.TotalBytesToReceive(&mut total);
+        let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+        let _ = op.State(&mut state);
+        let mut path_pw = PWSTR::null();
+        let path = if op.ResultFilePath(&mut path_pw).is_ok() {
+            take_pwstr(path_pw)
+        } else {
+            String::new()
+        };
+        let (status, error) = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+            ("completed", String::new())
+        } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+            let _ = op.InterruptReason(&mut reason);
+            let error = if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                "Download canceled"
+            } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
+            {
+                "Network error while downloading"
+            } else {
+                "Download failed"
+            };
+            ("failed", error.to_string())
+        } else {
+            ("running", String::new())
+        };
+        let _ = proxy.send_event(UserEvent::DownloadUpdated {
+            id,
+            bytes_received: bytes,
+            bytes_total: total,
+            status,
+            path,
+            error,
+        });
+    }
+}
+
 /// Attach low-level Chromium `ICoreWebView2` hooks to a content tab WebView.
 /// Call this BEFORE triggering the initial external URL navigation so 100% of initial requests
 /// and sub-frames are intercepted.
@@ -325,7 +379,7 @@ pub fn attach_chromium_hooks(
             );
         }
 
-        let p_block = proxy;
+        let p_block = proxy.clone();
         let mut req_token = 0i64;
         let _ = core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |wv, args| {
@@ -423,6 +477,81 @@ pub fn attach_chromium_hooks(
             })),
             &mut req_token,
         );
+
+        // 4. Track downloads (start, live progress, completion/failure, saved path)
+        if let Ok(webview4) = core.cast::<ICoreWebView2_4>() {
+            let p_dl = proxy;
+            let mut dl_token = 0i64;
+            let _ = webview4.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let Ok(op) = args.DownloadOperation() else {
+                        return Ok(());
+                    };
+                    let mut uri_pw = PWSTR::null();
+                    let url = if op.Uri(&mut uri_pw).is_ok() {
+                        take_pwstr(uri_pw)
+                    } else {
+                        String::new()
+                    };
+                    let mut path_pw = PWSTR::null();
+                    let path = if args.ResultFilePath(&mut path_pw).is_ok() {
+                        take_pwstr(path_pw)
+                    } else {
+                        String::new()
+                    };
+                    let mut mime_pw = PWSTR::null();
+                    let mime_type = if op.MimeType(&mut mime_pw).is_ok() {
+                        take_pwstr(mime_pw)
+                    } else {
+                        String::new()
+                    };
+                    let mut total = 0i64;
+                    let _ = op.TotalBytesToReceive(&mut total);
+                    let file_name = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "download".to_string());
+                    let id = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let _ = p_dl.send_event(UserEvent::DownloadStarted {
+                        id,
+                        url,
+                        file_name,
+                        mime_type,
+                        bytes_total: total,
+                        path,
+                    });
+
+                    let p_prog = p_dl.clone();
+                    let _ = op.add_BytesReceivedChanged(
+                        &BytesReceivedChangedEventHandler::create(Box::new(move |oper, _| {
+                            if let Some(oper) = oper {
+                                emit_download_update(&oper, id, &p_prog);
+                            }
+                            Ok(())
+                        })),
+                        &mut 0i64,
+                    );
+                    let p_state = p_dl.clone();
+                    let _ = op.add_StateChanged(
+                        &StateChangedEventHandler::create(Box::new(move |oper, _| {
+                            if let Some(oper) = oper {
+                                emit_download_update(&oper, id, &p_state);
+                            }
+                            Ok(())
+                        })),
+                        &mut 0i64,
+                    );
+                    // Suppress WebView2's own download flyout (edge://downloads); the app tracks it.
+                    let _ = args.SetHandled(true);
+                    Ok(())
+                })),
+                &mut dl_token,
+            );
+        }
     }
 }
 

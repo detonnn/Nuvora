@@ -163,7 +163,7 @@ const QUICK_COMMANDS: &[(&[&str], &str, &str, &str)] = &[
     ),
     (
         &["downloads", "download", "unduhan"],
-        "Open Downloads Folder",
+        "Open Downloads Manager",
         "Quick command • Ctrl+J",
         "downloads",
     ),

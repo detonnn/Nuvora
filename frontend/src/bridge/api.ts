@@ -182,7 +182,7 @@ export const nuvoraApi = {
     if (isAndroid()) {
       return (await androidBrowser.getDownloads()) || [];
     }
-    return [];
+    return (await fetch('/api/downloads').then((r) => r.json())) || [];
   },
 
   async requestDownload(url: string): Promise<DownloadItem | null> {
@@ -195,7 +195,14 @@ export const nuvoraApi = {
   async clearDownloads(): Promise<void> {
     if (isAndroid()) {
       await androidBrowser.clearDownloads();
+      return;
     }
+    await fetch('/api/downloads/clear', { method: 'POST' });
+  },
+
+  async openDownloadsFolder(): Promise<void> {
+    if (isAndroid()) return;
+    await fetch('/api/downloads/open-folder', { method: 'POST' });
   },
 
   async getBrowserVersion(): Promise<BrowserVersionInfo> {

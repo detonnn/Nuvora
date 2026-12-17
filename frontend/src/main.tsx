@@ -42,6 +42,9 @@ function resolveSurface(): React.ReactNode {
   if (path === 'bookmarks' || surface === 'bookmarks') {
     return <SettingsPanel initialSection="bookmarks" />;
   }
+  if (path === 'downloads' || surface === 'downloads') {
+    return <SettingsPanel initialSection="downloads" />;
+  }
   return <NewTabPage />;
 }
 

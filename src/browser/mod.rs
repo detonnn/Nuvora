@@ -13,7 +13,7 @@ use crate::{
     storage::{AppSettings, Storage},
 };
 use ipc::{parse_ipc_message, UiCommand};
-use omnibox::{BOOKMARKS_URL, HISTORY_URL, HOME, SETTINGS_URL};
+use omnibox::{BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, HOME, SETTINGS_URL};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
@@ -57,8 +57,57 @@ pub enum UserEvent {
     OpenPopupTab { opener_id: u32, url: String, private: bool },
     CosmeticDomScan { id: u32, url: String, classes: Vec<String>, ids: Vec<String> },
     TrackerBlocked,
+    DownloadStarted {
+        id: u64,
+        url: String,
+        file_name: String,
+        mime_type: String,
+        bytes_total: i64,
+        path: String,
+    },
+    DownloadUpdated {
+        id: u64,
+        bytes_received: i64,
+        bytes_total: i64,
+        status: &'static str,
+        path: String,
+        error: String,
+    },
     SettingsChanged,
     Exit,
+}
+
+#[derive(Clone)]
+struct DownloadEntry {
+    id: u64,
+    url: String,
+    file_name: String,
+    mime_type: String,
+    status: &'static str,
+    bytes_downloaded: i64,
+    bytes_total: i64,
+    error: String,
+    path: String,
+    created_at: u64,
+    last_emit: Instant,
+}
+
+impl DownloadEntry {
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "id": self.id,
+            "system_download_id": self.id,
+            "url": self.url,
+            "file_name": self.file_name,
+            "mime_type": self.mime_type,
+            "status": self.status,
+            "bytes_downloaded": self.bytes_downloaded.max(0),
+            "bytes_total": self.bytes_total.max(0),
+            "error": if self.error.is_empty() { serde_json::Value::Null } else { json!(self.error) },
+            "created_at": self.created_at,
+            "path": self.path,
+        })
+    }
 }
 
 struct SmokeState {
@@ -97,6 +146,7 @@ struct Browser {
     adblock_enabled: Arc<AtomicBool>,
     unsaved_blocks: u64,
     storage: Arc<Mutex<Storage>>,
+    downloads: Arc<Mutex<Vec<DownloadEntry>>>,
     settings: AppSettings,
     f11_fullscreen: bool,
     html_fullscreen_tab: Option<u32>,
@@ -168,6 +218,7 @@ fn build_protocol_response(
     req: wry::http::Request<Vec<u8>>,
     storage: &Arc<Mutex<Storage>>,
     suggest_cache: &Arc<SuggestCache>,
+    downloads: &Arc<Mutex<Vec<DownloadEntry>>>,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> wry::http::Response<Cow<'static, [u8]>> {
     let path = req.uri().path();
@@ -359,6 +410,26 @@ fn build_protocol_response(
                 Err(err) => json_resp(json!({"ok": false, "error": err})),
             }
         }
+        ("GET", "/api/downloads") => {
+            let list: Vec<_> = downloads
+                .lock()
+                .map(|g| g.iter().rev().map(|d| d.to_json()).collect())
+                .unwrap_or_default();
+            json_resp(serde_json::to_value(list).unwrap_or_default())
+        }
+        ("POST", "/api/downloads/clear") => {
+            if let Ok(mut g) = downloads.lock() {
+                g.retain(|d| d.status == "running" || d.status == "pending");
+            }
+            json_resp(json!({"ok": true}))
+        }
+        ("POST", "/api/downloads/open-folder") => {
+            if let Some(home) = std::env::var_os("USERPROFILE") {
+                let dl = std::path::PathBuf::from(home).join("Downloads");
+                let _ = std::process::Command::new("explorer.exe").arg(dl).spawn();
+            }
+            json_resp(json!({"ok": true}))
+        }
         _ => resp(
             "text/html; charset=utf-8",
             Cow::Borrowed(include_bytes!("../../frontend/dist/index.html")),
@@ -413,6 +484,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let blocker = AdBlocker::new_with_background_sync(&data);
     let adblock_enabled = Arc::new(AtomicBool::new(initial_settings.adblock_enabled));
     let suggest_cache = SuggestCache::new();
+    let downloads: Arc<Mutex<Vec<DownloadEntry>>> = Arc::new(Mutex::new(Vec::new()));
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let ipc_secret = format!("nv_{nanos:x}_{}", std::process::id());
@@ -457,11 +529,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_chrome = proxy.clone();
     let st_chrome = Arc::clone(&storage);
     let sc_chrome = Arc::clone(&suggest_cache);
+    let dl_chrome = Arc::clone(&downloads);
     let pr_chrome = proxy.clone();
     let chrome = WebViewBuilder::new()
         .with_background_color(DARK_BG)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_chrome, &sc_chrome, &pr_chrome)
+            build_protocol_response(req, &st_chrome, &sc_chrome, &dl_chrome, &pr_chrome)
         })
         .with_url(&ui_surface_url("chrome"))
         .with_bounds(rect(0.0, 0.0, logical_size(&window).0, TAB_ROW_H + NAV_BAR_H))
@@ -473,11 +546,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_vtabs = proxy.clone();
     let st_vtabs = Arc::clone(&storage);
     let sc_vtabs = Arc::clone(&suggest_cache);
+    let dl_vtabs = Arc::clone(&downloads);
     let pr_vtabs = proxy.clone();
     let vtabs = WebViewBuilder::new()
         .with_background_color(DARK_BG)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_vtabs, &sc_vtabs, &pr_vtabs)
+            build_protocol_response(req, &st_vtabs, &sc_vtabs, &dl_vtabs, &pr_vtabs)
         })
         .with_url(&ui_surface_url("vtabs"))
         .with_bounds(rect(0.0, NAV_BAR_H, VTABS_W, 700.0))
@@ -490,11 +564,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_menu = proxy.clone();
     let st_menu = Arc::clone(&storage);
     let sc_menu = Arc::clone(&suggest_cache);
+    let dl_menu = Arc::clone(&downloads);
     let pr_menu = proxy.clone();
     let menu_wv = WebViewBuilder::new()
         .with_background_color(DARK_BG)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_menu, &sc_menu, &pr_menu)
+            build_protocol_response(req, &st_menu, &sc_menu, &dl_menu, &pr_menu)
         })
         .with_url(&ui_surface_url("menu"))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -505,11 +580,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_omni = proxy.clone();
     let st_omni = Arc::clone(&storage);
     let sc_omni = Arc::clone(&suggest_cache);
+    let dl_omni = Arc::clone(&downloads);
     let pr_omni = proxy.clone();
     let omni_wv = WebViewBuilder::new()
         .with_background_color(DARK_BG)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_omni, &sc_omni, &pr_omni)
+            build_protocol_response(req, &st_omni, &sc_omni, &dl_omni, &pr_omni)
         })
         .with_url(&ui_surface_url("omnibox"))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -550,6 +626,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         adblock_enabled,
         unsaved_blocks: 0,
         storage,
+        downloads,
         settings: initial_settings,
         f11_fullscreen: false,
         html_fullscreen_tab: None,
@@ -1020,6 +1097,7 @@ impl Browser {
         );
         let st_proto = Arc::clone(&self.storage);
         let sc_proto = Arc::clone(&self.suggest_cache);
+        let dl_proto = Arc::clone(&self.downloads);
         let st_nav = Arc::clone(&self.storage);
         let secret_prefix = format!("{}:", self.ipc_secret);
         let init_js =
@@ -1034,7 +1112,7 @@ impl Browser {
             .with_background_color(DARK_BG)
             .with_visible(show_immediately)
             .with_custom_protocol("brows".into(), move |_id, req| {
-                build_protocol_response(req, &st_proto, &sc_proto, &p_proto)
+                build_protocol_response(req, &st_proto, &sc_proto, &dl_proto, &p_proto)
             })
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -1323,6 +1401,12 @@ impl Browser {
             .map(|g| (g.is_bookmarked(cur_url), g.list_bookmarks()))
             .unwrap_or((false, Vec::new()));
 
+        let downloads: Vec<_> = self
+            .downloads
+            .lock()
+            .map(|g| g.iter().rev().map(|d| d.to_json()).collect())
+            .unwrap_or_default();
+
         let state = json!({
             "tabs": tabs,
             "active": a.map(|t| t.id),
@@ -1334,6 +1418,7 @@ impl Browser {
             "zoom": a.map_or(100, |t| t.zoom),
             "bookmarked": bookmarked,
             "bookmarks": bookmarks,
+            "downloads": downloads,
             "show_bookmarks_bar": self.show_bookmarks_bar(),
             "menu_open": self.menu_open,
             "maximized": self.window.is_maximized(),
@@ -1487,6 +1572,83 @@ impl Browser {
             UserEvent::Navigate(id, url) => {
                 if let Some(i) = self.index(id) {
                     let _ = self.tabs[i].webview.load_url(&url);
+                }
+            }
+            UserEvent::DownloadStarted {
+                id,
+                url,
+                file_name,
+                mime_type,
+                bytes_total,
+                path,
+            } => {
+                if let Ok(mut g) = self.downloads.lock() {
+                    if !g.iter().any(|d| d.id == id) {
+                        g.push(DownloadEntry {
+                            id,
+                            url,
+                            file_name,
+                            mime_type,
+                            status: "running",
+                            bytes_downloaded: 0,
+                            bytes_total,
+                            error: String::new(),
+                            path,
+                            created_at: SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                            last_emit: Instant::now(),
+                        });
+                    }
+                }
+                self.sync_ui();
+            }
+            UserEvent::DownloadUpdated {
+                id,
+                bytes_received,
+                bytes_total,
+                status,
+                path,
+                error,
+            } => {
+                let mut should_sync = false;
+                if let Ok(mut g) = self.downloads.lock() {
+                    if let Some(d) = g.iter_mut().find(|d| d.id == id) {
+                        let status_changed = d.status != status;
+                        let mut total = if bytes_total > 0 { bytes_total } else { d.bytes_total };
+                        let mut bytes = bytes_received.max(0);
+                        if status == "completed" {
+                            if total == 0 && !path.is_empty() {
+                                total = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+                            }
+                            if bytes == 0 {
+                                bytes = total;
+                            }
+                        }
+                        let changed = status_changed
+                            || d.bytes_downloaded != bytes
+                            || d.bytes_total != total
+                            || d.status == "running"
+                            || d.error != error;
+                        d.bytes_downloaded = bytes;
+                        d.bytes_total = total;
+                        d.status = status;
+                        if !path.is_empty() {
+                            d.path = path;
+                        }
+                        d.error = error;
+                        if status_changed {
+                            d.last_emit = Instant::now();
+                            should_sync = true;
+                        } else if changed && d.last_emit.elapsed() >= Duration::from_millis(120) {
+                            d.last_emit = Instant::now();
+                            should_sync = true;
+                        }
+                    }
+                }
+                if should_sync {
+                    self.sync_ui();
                 }
             }
             UserEvent::Exit => {}
@@ -1682,6 +1844,7 @@ impl Browser {
                     "settings" => self.open_or_focus_internal(SETTINGS_URL),
                     "history" => self.open_or_focus_internal(HISTORY_URL),
                     "bookmarks" => self.open_or_focus_internal(BOOKMARKS_URL),
+                    "downloads" => self.open_or_focus_internal(DOWNLOADS_URL),
                     _ => {}
                 }
             }
@@ -1757,10 +1920,8 @@ impl Browser {
                 }
             }
             UiCommand::Downloads => {
-                if let Some(home) = std::env::var_os("USERPROFILE") {
-                    let dl = std::path::PathBuf::from(home).join("Downloads");
-                    let _ = std::process::Command::new("explorer.exe").arg(dl).spawn();
-                }
+                self.exit_all_fullscreen();
+                self.open_or_focus_internal(DOWNLOADS_URL);
             }
             UiCommand::ClearData => {
                 if let Ok(g) = self.storage.lock() {

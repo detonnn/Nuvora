@@ -98,6 +98,7 @@ export interface DownloadItem {
   bytes_total: number;
   error?: string;
   created_at: number;
+  path?: string;
 }
 
 export interface BrowserVersionInfo {
@@ -125,6 +126,7 @@ export interface BrowserState {
   zoom: number;
   bookmarked: boolean;
   bookmarks: BookmarkItem[];
+  downloads: DownloadItem[];
   show_bookmarks_bar: boolean;
   menu_open: boolean;
   maximized: boolean;

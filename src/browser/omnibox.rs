@@ -6,6 +6,7 @@ pub const NEWTAB_URL: &str = "http://brows.internal/newtab";
 pub const SETTINGS_URL: &str = "http://brows.internal/settings";
 pub const HISTORY_URL: &str = "http://brows.internal/history";
 pub const BOOKMARKS_URL: &str = "http://brows.internal/bookmarks";
+pub const DOWNLOADS_URL: &str = "http://brows.internal/downloads";
 pub const HOME: &str = NEWTAB_URL;
 
 pub fn is_newtab(url: &str) -> bool {
@@ -47,6 +48,7 @@ pub fn resolve_with_engine(input: &str, engine: &str) -> String {
                 "settings" => SETTINGS_URL.to_string(),
                 "history" => HISTORY_URL.to_string(),
                 "bookmarks" => BOOKMARKS_URL.to_string(),
+                "downloads" => DOWNLOADS_URL.to_string(),
                 _ => format!("{INTERNAL_ORIGIN}/{page}"),
             };
         }
@@ -80,6 +82,7 @@ mod tests {
         assert_eq!(resolve_input("about:blank"), "about:blank");
         assert_eq!(resolve_input("nuvora://settings"), SETTINGS_URL);
         assert_eq!(resolve_input("brows://history"), HISTORY_URL);
+        assert_eq!(resolve_input("nuvora://downloads"), DOWNLOADS_URL);
     }
 
     #[test]

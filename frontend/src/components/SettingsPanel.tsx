@@ -16,7 +16,6 @@ import {
   ContrastIcon,
   DownloadIcon,
   EditIcon,
-  ReloadIcon,
   SearchIcon,
   ShieldIcon,
   UserIcon,
@@ -53,7 +52,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
   const [editBmTitle, setEditBmTitle] = useState('');
   const [editBmUrl, setEditBmUrl] = useState('');
 
-  // Downloads state (Android)
+  // Downloads state
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [manualDownloadUrl, setManualDownloadUrl] = useState('');
 
@@ -83,12 +82,11 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
   }, []);
 
   const loadDownloads = useCallback(async () => {
-    if (!mobile) return;
     try {
       const list = await nuvoraApi.getDownloads();
       setDownloads(list);
     } catch {}
-  }, [mobile]);
+  }, []);
 
   useEffect(() => {
     setActiveTab(initialSection);
@@ -113,14 +111,14 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
 
   // Automatically poll live download progress while any download is active
   useEffect(() => {
-    if (!mobile || activeTab !== 'downloads') return undefined;
+    if (activeTab !== 'downloads') return undefined;
     const hasActive = downloads.some((d) => d.status === 'running' || d.status === 'pending');
     if (!hasActive) return undefined;
     const id = window.setInterval(() => {
       void loadDownloads();
-    }, 1500);
+    }, 600);
     return () => window.clearInterval(id);
-  }, [mobile, activeTab, downloads, loadDownloads]);
+  }, [activeTab, downloads, loadDownloads]);
 
   const updateCfg = async (patch: Partial<AppSettings>) => {
     const next = { ...cfg, ...patch };
@@ -198,7 +196,6 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
   const matchesQuery = (text: string) => !q || text.toLowerCase().includes(q);
   const showSec = (sec: SectionId) => {
     if (mobile && sec === 'tabs') return false;
-    if (!mobile && sec === 'downloads') return false;
     if (q) {
       return sec !== 'history' && sec !== 'bookmarks' && sec !== 'downloads';
     }
@@ -362,6 +359,15 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
               onClick={() => {
                 setSearch('');
                 setActiveTab('bookmarks');
+              }}
+            />
+            <NavBtn
+              active={activeTab === 'downloads'}
+              icon={<DownloadIcon className="w-4 h-4" />}
+              label="Downloads"
+              onClick={() => {
+                setSearch('');
+                setActiveTab('downloads');
               }}
             />
           </aside>
@@ -1000,18 +1006,26 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
             </section>
           )}
 
-          {!q && mobile && activeTab === 'downloads' && (
+          {!q && activeTab === 'downloads' && (
             <section className="flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2">
                 <SectionTitle>Downloads</SectionTitle>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 text-[12px] text-[#8c92a0]">
+                  {!mobile && (
+                    <button
+                      type="button"
+                      onClick={() => void nuvoraApi.openDownloadsFolder()}
+                      className="px-2 py-1 rounded-md hover:text-[#e6e8ed] hover:bg-white/5 transition-colors"
+                    >
+                      Open folder
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void loadDownloads()}
-                    className="h-8 px-3 rounded-full border border-[#343846] bg-[#1a1c24] text-[12px] flex items-center gap-1.5"
+                    className="px-2 py-1 rounded-md hover:text-[#e6e8ed] hover:bg-white/5 transition-colors"
                   >
-                    <ReloadIcon className="w-3.5 h-3.5" />
-                    <span>Refresh</span>
+                    Refresh
                   </button>
                   {downloads.length > 0 && (
                     <button
@@ -1021,95 +1035,92 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                         void loadDownloads();
                         showToast('Download list cleared');
                       }}
-                      className="h-8 px-3 rounded-full border border-[#5b2630] bg-[#1e2029] text-rose-300 text-[12px]"
+                      className="px-2 py-1 rounded-md hover:text-[#e6e8ed] hover:bg-white/5 transition-colors"
                     >
-                      Clear list
+                      Clear
                     </button>
                   )}
                 </div>
               </div>
 
-              <Card>
-                <form
-                  onSubmit={handleManualDownload}
-                  className="flex items-center gap-2 px-3.5 py-3"
-                >
-                  <DownloadIcon className="w-4 h-4 text-[#8c92a0] shrink-0" />
-                  <input
-                    value={manualDownloadUrl}
-                    onChange={(e) => setManualDownloadUrl(e.target.value)}
-                    placeholder="Direct file URL (https://...)"
-                    required
-                    className="flex-1 h-9 rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[12.5px] outline-none focus:border-[#a5b4fc] min-w-0"
-                  />
-                  <button
-                    type="submit"
-                    className="h-9 px-3.5 rounded-full bg-[#a5b4fc] text-[#111318] font-semibold text-[12px] shrink-0"
+              {mobile && (
+                <Card>
+                  <form
+                    onSubmit={handleManualDownload}
+                    className="flex items-center gap-2 px-3.5 py-3"
                   >
-                    Download
-                  </button>
-                </form>
-              </Card>
+                    <DownloadIcon className="w-4 h-4 text-[#8c92a0] shrink-0" />
+                    <input
+                      value={manualDownloadUrl}
+                      onChange={(e) => setManualDownloadUrl(e.target.value)}
+                      placeholder="Direct file URL (https://...)"
+                      required
+                      className="flex-1 h-9 rounded-lg border border-[#343846] bg-[#14161c] text-[#e6e8ed] px-3 text-[12.5px] outline-none focus:border-[#a5b4fc] min-w-0"
+                    />
+                    <button
+                      type="submit"
+                      className="h-9 px-3.5 rounded-full bg-[#a5b4fc] text-[#111318] font-semibold text-[12px] shrink-0"
+                    >
+                      Download
+                    </button>
+                  </form>
+                </Card>
+              )}
 
               <Card>
                 {downloads.length === 0 ? (
                   <div className="p-7 text-center text-[#7f8594] text-[13px]">
-                    No downloads yet. Files downloaded in Nuvora are saved to your device&apos;s Downloads folder.
+                    No downloads yet.
                   </div>
                 ) : (
                   downloads.map((dl) => {
+                    const running = dl.status === 'running' || dl.status === 'pending';
                     const sizeText =
                       dl.bytes_total > 0
-                        ? `${(dl.bytes_total / (1024 * 1024)).toFixed(2)} MB`
+                        ? running && typeof dl.bytes_downloaded === 'number'
+                          ? `${(dl.bytes_downloaded / (1024 * 1024)).toFixed(1)} / ${(dl.bytes_total / (1024 * 1024)).toFixed(1)} MB`
+                          : `${(dl.bytes_total / (1024 * 1024)).toFixed(1)} MB`
                         : dl.bytes_downloaded && dl.bytes_downloaded > 0
                         ? `${(dl.bytes_downloaded / 1024).toFixed(0)} KB`
                         : '';
-                    const badgeClass =
+                    const pct = running && dl.bytes_total > 0 && typeof dl.bytes_downloaded === 'number'
+                      ? Math.min(100, Math.round((dl.bytes_downloaded / dl.bytes_total) * 100))
+                      : null;
+                    const statusText =
                       dl.status === 'completed'
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25'
+                        ? 'Done'
                         : dl.status === 'failed'
-                        ? 'bg-rose-500/15 text-rose-300 border-rose-400/25'
-                        : 'bg-[#a5b4fc]/15 text-[#c7d2fe] border-[#a5b4fc]/25';
-
-                    const pct =
-                      dl.status === 'running' &&
-                      dl.bytes_total > 0 &&
-                      typeof dl.bytes_downloaded === 'number'
-                        ? Math.min(100, Math.round((dl.bytes_downloaded / dl.bytes_total) * 100))
-                        : null;
+                        ? 'Failed'
+                        : pct !== null ? `${pct}%` : 'Downloading';
 
                     return (
                       <div
                         key={dl.id}
-                        className="flex flex-col gap-2 px-4 py-3 border-b border-[#22252f] last:border-b-0"
+                        className="flex flex-col gap-2 px-4 py-3 border-b border-[#22252f] last:border-b-0 nv-dl-item"
                       >
-                        <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <div className="text-[13px] font-medium text-[#e6e8ed] truncate">
+                            <div className="text-[13px] text-[#e6e8ed] truncate">
                               {dl.file_name}
                             </div>
-                            <div className="text-[11.5px] text-[#7f8594] truncate">{dl.url}</div>
+                            <div className="text-[11.5px] text-[#7f8594] truncate mt-0.5">
+                              {[statusText, sizeText].filter(Boolean).join(' · ')}
+                            </div>
                             {dl.error && (
-                              <div className="text-[11.5px] text-rose-300 mt-0.5">{dl.error}</div>
-                            )}
-                          </div>
-                          <div className="flex flex-col items-end gap-1 shrink-0">
-                            <span
-                              className={`text-[11px] font-medium px-2.5 py-0.5 rounded-full border capitalize ${badgeClass}`}
-                            >
-                              {pct !== null ? `${pct}%` : dl.status}
-                            </span>
-                            {sizeText && (
-                              <span className="text-[11px] text-[#7f8594]">{sizeText}</span>
+                              <div className="text-[11.5px] text-[#b38a8a] mt-0.5">{dl.error}</div>
                             )}
                           </div>
                         </div>
-                        {pct !== null && (
-                          <div className="w-full h-1.5 rounded-full bg-white/8 overflow-hidden">
-                            <div
-                              className="h-full bg-[#a5b4fc] transition-all duration-200"
-                              style={{ width: `${pct}%` }}
-                            />
+                        {(running || dl.status === 'completed') && (
+                          <div className="w-full h-[3px] rounded-full bg-white/[0.06] overflow-hidden">
+                            {dl.status === 'completed' || pct !== null ? (
+                              <div
+                                className="h-full rounded-full bg-emerald-400/85 transition-[width] duration-300 ease-out"
+                                style={{ width: `${dl.status === 'completed' ? 100 : pct}%` }}
+                              />
+                            ) : (
+                              <div className="nv-dl-indeterminate h-full w-1/3 rounded-full bg-emerald-400/50" />
+                            )}
                           </div>
                         )}
                       </div>
