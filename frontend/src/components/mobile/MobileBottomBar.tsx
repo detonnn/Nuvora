@@ -36,7 +36,7 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
   return (
     <nav
       aria-label="Mobile Browser Navigation"
-      className="relative w-full h-[62px] px-2.5 bg-[var(--nv-bar)] border-t border-[var(--nv-border)] flex items-center gap-1.5 select-none shrink-0 touch-manipulation"
+      className="relative w-full h-[56px] px-2 bg-[var(--nv-bar)] border-t border-[var(--nv-border)] flex items-center gap-1 select-none shrink-0 touch-manipulation"
     >
       {/* Top Edge Loading Progress Bar */}
       {state.loading && (
@@ -87,7 +87,7 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') onOpenOmnibox();
         }}
-        className={`flex-1 h-[42px] min-w-0 rounded-2xl border px-3 flex items-center gap-2 bg-[var(--nv-omni)] active:bg-[var(--nv-omni-focus)] active:scale-[0.99] transition-all ${
+        className={`flex-1 h-[40px] min-w-0 rounded-2xl border px-3 flex items-center gap-2 bg-[var(--nv-omni)] active:bg-[var(--nv-omni-focus)] active:scale-[0.99] transition-all ${
           state.private ? 'border-violet-400/45' : 'border-[var(--nv-border)]'
         }`}
       >

@@ -35,7 +35,7 @@ export const MobileBrowserShell: React.FC = () => {
     !onboardingDismissed && state.tabs.length > 0 && state.settings.onboarding_completed === false;
 
   // Keep Kotlin's UI WebView viewport height synchronized:
-  // expanded (`MATCH_PARENT`) when showing any overlay or onboarding; compact (`62dp`) when browsing a website.
+  // expanded (`MATCH_PARENT`) when showing any overlay or onboarding; compact (`56dp`) when browsing a website.
   useEffect(() => {
     const shouldExpand = overlay !== 'none' || showOnboarding;
     const shouldFocusInput = overlay === 'omnibox';

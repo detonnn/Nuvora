@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.Parcel
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -35,10 +36,13 @@ import com.nuvora.browser.core.AdblockEngine
 import com.nuvora.browser.core.UrlPolicy
 import com.nuvora.browser.downloads.DownloadController
 import com.nuvora.browser.model.AppSettings
+import com.nuvora.browser.model.BookmarkItem
 import com.nuvora.browser.model.BrowserStateSnapshot
 import com.nuvora.browser.model.TabSnapshot
 import com.nuvora.browser.storage.NuvoraDatabase
 import java.io.ByteArrayInputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -59,7 +63,7 @@ class BrowserEngineController(
     private val contentContainer: FrameLayout,
     private val fullscreenContainer: FrameLayout,
     private val database: NuvoraDatabase,
-    private val adblockEngine: AdblockEngine,
+    @Volatile private var adblockEngine: AdblockEngine,
     private val downloadController: DownloadController,
     private val onStateChanged: (BrowserStateSnapshot) -> Unit,
     private val onFullscreenChanged: (Boolean) -> Unit,
@@ -97,8 +101,19 @@ class BrowserEngineController(
     private var nextTabId: Int = 1
     private var accessClock: Long = 1L
 
-    private var settings: AppSettings = database.loadSettings()
+    @Volatile private var settings: AppSettings = database.loadSettings()
     private val pendingBlockedCount = AtomicLong(0L)
+    private val flushScheduled = AtomicBoolean(false)
+
+    private var lastPersistedSessionKey: String? = null
+    private var bookmarksCache: List<BookmarkItem>? = null
+    private var stateEmitScheduled: Boolean = false
+    private var lastProgressEmitValue: Int = -1
+    private var lastProgressEmitAt: Long = 0L
+    private val cosmeticInjectedUrl = HashMap<String, String>()
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "nuvora-web-io").apply { isDaemon = true }
+    }
 
     // HTML5 Fullscreen custom view state
     private var customFullscreenView: View? = null
@@ -109,6 +124,19 @@ class BrowserEngineController(
     }
 
     fun currentSettings(): AppSettings = settings
+
+    fun replaceAdblockEngine(newEngine: AdblockEngine) {
+        adblockEngine = newEngine
+        tabs.forEach { tab ->
+            if (!UrlPolicy.isInternal(tab.url)) {
+                tab.webView?.let { injectCosmeticShield(it, tab.url, force = true) }
+            }
+        }
+    }
+
+    fun invalidateBookmarksCache() {
+        bookmarksCache = null
+    }
 
     fun isHtmlFullscreenActive(): Boolean = customFullscreenView != null
 
@@ -403,7 +431,7 @@ class BrowserEngineController(
                     settings.cookiesEnabled && !(tab.isPrivate && settings.thirdPartyCookiesBlockedInPrivate)
                 )
                 if (!UrlPolicy.isInternal(tab.url)) {
-                    injectCosmeticShield(wv, tab.url)
+                    injectCosmeticShield(wv, tab.url, force = true)
                 }
             }
         }
@@ -443,11 +471,11 @@ class BrowserEngineController(
     }
 
     fun buildStateSnapshot(): BrowserStateSnapshot {
-        flushBlockedTrackersToDb()
         val cur = activeTab()
         val curUrl = cur?.url ?: UrlPolicy.HOME_URL
-        val bookmarks = database.listBookmarks()
+        val bookmarks = bookmarksCache ?: database.listBookmarks().also { bookmarksCache = it }
         val isBm = !UrlPolicy.isInternal(curUrl) && bookmarks.any { it.url == curUrl }
+        val blockedTotal = settings.trackersBlocked + pendingBlockedCount.get()
 
         return BrowserStateSnapshot(
             tabs = tabs.map { it.toSnapshot() },
@@ -461,7 +489,7 @@ class BrowserEngineController(
             canGoForward = cur?.canGoForward ?: false,
             bookmarked = isBm,
             bookmarks = bookmarks,
-            settings = settings,
+            settings = settings.copy(trackersBlocked = blockedTotal),
             versionName = BuildConfig.VERSION_NAME,
         )
     }
@@ -471,7 +499,12 @@ class BrowserEngineController(
             mainHandler.post { emitState() }
             return
         }
-        onStateChanged(buildStateSnapshot())
+        if (stateEmitScheduled) return
+        stateEmitScheduled = true
+        mainHandler.postDelayed({
+            stateEmitScheduled = false
+            onStateChanged(buildStateSnapshot())
+        }, STATE_EMIT_COALESCE_MS)
     }
 
     // -------------------------------------------------------------------------
@@ -611,6 +644,13 @@ class BrowserEngineController(
         exitHtmlFullscreen()
         tabs.forEach { destroyTabWebView(it) }
         tabs.clear()
+        mainHandler.removeCallbacksAndMessages(null)
+        ioExecutor.shutdown()
+        try {
+            ioExecutor.awaitTermination(500, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -732,9 +772,7 @@ class BrowserEngineController(
                 @Suppress("DEPRECATION")
                 saveFormData = false
                 setGeolocationEnabled(false)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    safeBrowsingEnabled = true
-                }
+                safeBrowsingEnabled = true
                 userAgentString = "$userAgentString NuvoraMobile/${BuildConfig.VERSION_NAME}"
             }
         }
@@ -762,6 +800,50 @@ class BrowserEngineController(
 
         tab.webView = wv
         return wv
+    }
+
+    private fun inferResourceType(request: WebResourceRequest): AdblockEngine.ResourceType {
+        if (request.isForMainFrame) return AdblockEngine.ResourceType.DOCUMENT
+        val headers = request.requestHeaders
+        val destination = headers["Sec-Fetch-Dest"]?.lowercase().orEmpty()
+        when (destination) {
+            "script", "worker", "sharedworker" -> return AdblockEngine.ResourceType.SCRIPT
+            "image" -> return AdblockEngine.ResourceType.IMAGE
+            "style" -> return AdblockEngine.ResourceType.STYLESHEET
+            "iframe", "frame", "document" -> return AdblockEngine.ResourceType.SUBDOCUMENT
+            "font" -> return AdblockEngine.ResourceType.FONT
+            "audio", "video", "track" -> return AdblockEngine.ResourceType.MEDIA
+            "empty" -> return AdblockEngine.ResourceType.XMLHTTPREQUEST
+            "websocket" -> return AdblockEngine.ResourceType.WEBSOCKET
+        }
+
+        val accept = headers["Accept"]?.lowercase().orEmpty()
+        when {
+            accept.startsWith("image/") -> return AdblockEngine.ResourceType.IMAGE
+            accept.startsWith("text/css") -> return AdblockEngine.ResourceType.STYLESHEET
+            accept.startsWith("text/html") || accept.startsWith("application/xhtml") ->
+                return AdblockEngine.ResourceType.SUBDOCUMENT
+            accept.startsWith("video/") || accept.startsWith("audio/") ->
+                return AdblockEngine.ResourceType.MEDIA
+            accept.startsWith("font/") || accept.contains("font/") ->
+                return AdblockEngine.ResourceType.FONT
+            accept.contains("javascript") -> return AdblockEngine.ResourceType.SCRIPT
+            accept.startsWith("application/json") -> return AdblockEngine.ResourceType.XMLHTTPREQUEST
+        }
+
+        val path = request.url?.path?.lowercase().orEmpty()
+        return when {
+            path.endsWith(".js") || path.endsWith(".mjs") -> AdblockEngine.ResourceType.SCRIPT
+            path.endsWith(".css") -> AdblockEngine.ResourceType.STYLESHEET
+            path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+                path.endsWith(".gif") || path.endsWith(".webp") || path.endsWith(".svg") ||
+                path.endsWith(".avif") || path.endsWith(".ico") -> AdblockEngine.ResourceType.IMAGE
+            path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") ||
+                path.endsWith(".otf") -> AdblockEngine.ResourceType.FONT
+            path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".m3u8") ||
+                path.endsWith(".mp3") || path.endsWith(".m4a") -> AdblockEngine.ResourceType.MEDIA
+            else -> AdblockEngine.ResourceType.OTHER
+        }
     }
 
     private fun createTabWebViewClient(tab: TabEntry): WebViewClient = object : WebViewClient() {
@@ -817,7 +899,8 @@ class BrowserEngineController(
             if (request.isForMainFrame) return null
 
             val pageUrlSnapshot = tab.url
-            if (adblockEngine.shouldBlock(reqUrl, pageUrlSnapshot, isMainFrame = false)) {
+            val resourceType = inferResourceType(request)
+            if (adblockEngine.shouldBlock(reqUrl, pageUrlSnapshot, isMainFrame = false, resourceType = resourceType)) {
                 recordTrackerBlocked()
                 return WebResourceResponse(
                     "text/plain",
@@ -840,7 +923,7 @@ class BrowserEngineController(
             tab.progress = 15
             syncNavFlags(tab)
             if (settings.adblockEnabled) {
-                injectCosmeticShield(view, actualUrl)
+                injectCosmeticShield(view, actualUrl, force = true)
             }
             emitState()
         }
@@ -870,18 +953,30 @@ class BrowserEngineController(
             syncNavFlags(tab)
 
             if (settings.adblockEnabled) {
-                injectCosmeticShield(view, actualUrl)
+                injectCosmeticShield(view, actualUrl, force = true)
             }
 
+            val historyUrl = actualUrl
+            val historyTitle = tab.title
             if (!tab.isPrivate &&
-                (actualUrl.startsWith("https://", ignoreCase = true) ||
-                    actualUrl.startsWith("http://", ignoreCase = true)) &&
-                !UrlPolicy.isInternal(actualUrl)
+                (historyUrl.startsWith("https://", ignoreCase = true) ||
+                    historyUrl.startsWith("http://", ignoreCase = true)) &&
+                !UrlPolicy.isInternal(historyUrl)
             ) {
-                database.addHistory(actualUrl, tab.title, isPrivateMode = false)
+                ioExecutor.execute {
+                    try {
+                        database.addHistory(historyUrl, historyTitle, isPrivateMode = false)
+                    } catch (_: Exception) {
+                    }
+                }
             }
 
-            CookieManager.getInstance().flush()
+            ioExecutor.execute {
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (_: Exception) {
+                }
+            }
             persistSession()
             emitState()
         }
@@ -924,12 +1019,23 @@ class BrowserEngineController(
     private fun createTabWebChromeClient(tab: TabEntry): WebChromeClient = object : WebChromeClient() {
 
         override fun onProgressChanged(view: WebView, newProgress: Int) {
-            tab.progress = newProgress.coerceIn(0, 100)
-            tab.isLoading = newProgress < 100
-            if (newProgress >= 65 && settings.adblockEnabled) {
+            val progress = newProgress.coerceIn(0, 100)
+            tab.progress = progress
+            tab.isLoading = progress < 100
+            if (progress >= 65 && settings.adblockEnabled) {
                 injectCosmeticShield(view, tab.url)
             }
-            if (tab.id == activeTabId) {
+            if (tab.id != activeTabId) return
+
+            // Coalesce progress ticks: a page fires dozens of them and each one
+            // rebuilds the bridge snapshot. Emit on 5% steps or every 150 ms.
+            val now = SystemClock.elapsedRealtime()
+            if (progress == 100 ||
+                progress - lastProgressEmitValue >= 5 ||
+                now - lastProgressEmitAt >= PROGRESS_EMIT_INTERVAL_MS
+            ) {
+                lastProgressEmitValue = progress
+                lastProgressEmitAt = now
                 emitState()
             }
         }
@@ -1112,24 +1218,7 @@ class BrowserEngineController(
             null
         } ?: return
 
-        val pm = activityContext.packageManager
-        val canResolve = parsedIntent.resolveActivity(pm) != null
-        if (!canResolve) {
-            val fallbackUrl = parsedIntent.getStringExtra("browser_fallback_url")?.trim()
-            if (!fallbackUrl.isNullOrBlank()) {
-                val decision = UrlPolicy.evaluateNavigation(
-                    rawUrl = fallbackUrl,
-                    stripTracking = settings.stripTracking,
-                    httpsUpgrade = settings.httpsUpgrade,
-                )
-                if (decision is UrlPolicy.NavigationDecision.LoadWebUrl) {
-                    navigate(decision.url)
-                    return
-                }
-            }
-            onToast("No installed app can open this $scheme link.")
-            return
-        }
+        val fallbackUrl = parsedIntent.getStringExtra("browser_fallback_url")?.trim()
 
         if (parsedIntent.`package` == activityContext.packageName) return
 
@@ -1140,16 +1229,30 @@ class BrowserEngineController(
                 try {
                     activityContext.startActivity(parsedIntent)
                 } catch (_: Exception) {
-                    onToast("Unable to launch external application.")
+                    if (!fallbackUrl.isNullOrBlank()) {
+                        val decision = UrlPolicy.evaluateNavigation(
+                            rawUrl = fallbackUrl,
+                            stripTracking = settings.stripTracking,
+                            httpsUpgrade = settings.httpsUpgrade,
+                        )
+                        if (decision is UrlPolicy.NavigationDecision.LoadWebUrl) {
+                            navigate(decision.url)
+                            return@setPositiveButton
+                        }
+                    }
+                    onToast("No installed app can open this $scheme link.")
                 }
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun injectCosmeticShield(view: WebView, pageUrl: String) {
+    private fun injectCosmeticShield(view: WebView, pageUrl: String, force: Boolean = false) {
+        val key = view.hashCode().toString()
+        if (!force && cosmeticInjectedUrl[key] == pageUrl) return
         val script = adblockEngine.buildShieldInjectionScript(pageUrl, settings.adblockEnabled)
         if (script.isNotEmpty()) {
+            cosmeticInjectedUrl[key] = pageUrl
             view.evaluateJavascript(script, null)
         }
     }
@@ -1164,8 +1267,13 @@ class BrowserEngineController(
 
     private fun recordTrackerBlocked() {
         val buffered = pendingBlockedCount.incrementAndGet()
-        if (buffered >= 8L) {
-            flushBlockedTrackersToDb()
+        if (buffered >= 8L && flushScheduled.compareAndSet(false, true)) {
+            // shouldInterceptRequest runs on WebView IO threads; DB + settings
+            // writes stay on the main thread so they cannot race updateSettings().
+            mainHandler.post {
+                flushScheduled.set(false)
+                flushBlockedTrackersToDb()
+            }
         }
     }
 
@@ -1193,12 +1301,17 @@ class BrowserEngineController(
     private fun persistSession() {
         val nonPrivate = tabs.filter { !it.isPrivate && it.url.isNotBlank() }
         val activeNonPrivateIdx = nonPrivate.indexOfFirst { it.id == activeTabId }.coerceAtLeast(0)
-        database.saveSession(nonPrivate.map { it.url }, activeNonPrivateIdx)
+        val urls = nonPrivate.map { it.url }
+        val key = "$activeNonPrivateIdx|${urls.joinToString("\n")}"
+        if (key == lastPersistedSessionKey) return
+        lastPersistedSessionKey = key
+        database.saveSession(urls, activeNonPrivateIdx)
     }
 
     private fun destroyTabWebView(tab: TabEntry) {
         val wv = tab.webView ?: return
         tab.webView = null
+        cosmeticInjectedUrl.remove(wv.hashCode().toString())
         try {
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
@@ -1230,6 +1343,8 @@ class BrowserEngineController(
     companion object {
         private const val MAX_LIVE_WEBVIEWS = 5
         private const val MAX_SAVED_WEBVIEW_BUNDLE_BYTES = 180_000
+        private const val STATE_EMIT_COALESCE_MS = 60L
+        private const val PROGRESS_EMIT_INTERVAL_MS = 150L
 
         fun defaultTitleForUrl(url: String): String = when {
             UrlPolicy.isNewTab(url) -> "New Tab"

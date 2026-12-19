@@ -1,6 +1,7 @@
 ! Nuvora Built-in Core Ad, Popup, YouTube & Tracker Filter Rules
 ! Compatible with EasyList, EasyPrivacy, uBlock Origin & ABPindo syntax.
-! Remote filter lists (EasyList, EasyPrivacy, uAssets, Peter Lowe, ABPindo) are synced automatically in the background.
+! Remote filter lists (Peter Lowe, ABPindo) refresh in the background into a validated
+! on-device cache; the bundled list below always remains the safe fallback.
 
 ! ============================================================================
 ! 1. Google Ads / DoubleClick / AdSense / IMA Video Ads
@@ -384,3 +385,21 @@ m.youtube.com##ytm-rich-item-renderer:has(ytm-ad-slot-renderer)
 ##.slot-iklan
 ##.floating-ads
 ##.sticky-ads
+
+! ============================================================================
+! 9. Exception Allowlist (sign-in, consent, reCAPTCHA, playback, thumbnails)
+! These always win over block rules above. Keep minimal and first-party safe.
+! ============================================================================
+@@||accounts.google.com^
+@@||accounts.youtube.com^
+@@||consent.google.com^
+@@||consent.youtube.com^
+@@||apis.google.com^$script,third-party
+@@||www.google.com/recaptcha/
+@@||www.gstatic.com/recaptcha/
+@@||i.ytimg.com^
+@@||yt3.ggpht.com^
+@@||youtube.com/signin
+@@||youtube.com/logout
+@@||m.youtube.com/signin
+@@||m.youtube.com/logout

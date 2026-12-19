@@ -2,7 +2,9 @@
 
 **Package:** `com.nuvora.browser`  
 **Supported OS Range:** Android 8.0 Oreo (`API 26`) through Android 15 (`API 35`)  
-**Target Build:** `v1.0.0` (`versionCode = 10000`)
+**Target Build:** `v1.2.1` (`versionCode = 10201`)
+
+> Scope: debug APK built from the uncommitted v1.2.1 working tree. This list is the required real-device gate before promoting to a release candidate.
 
 ---
 
@@ -11,7 +13,7 @@
 ### Covered by Automated Build & Unit Tests (Already Executed)
 - **TypeScript & React Bundle Integrity:** `npx tsc -b --pretty false` and `npm run build` (`frontend/`).
 - **Omnibox & URL Policy (`NuvoraCoreUnitTest`):** URL vs. search query detection, `nuvora://` & `brows://` internal routing, dangerous scheme blocking (`javascript:`, `vbscript:`, `file:`, `content:`, `data:`, `blob:`), `utm_*` & 21 click-tracker parameter stripping, HTTPS upgrade, and localhost/RFC1918 LAN exemptions.
-- **Adblock Filter Engine (`NuvoraCoreUnitTest`):** Shared `src/adblock/default_filters.txt` parsing, `$third-party` rule scoping, ad-tech unescaped `|`/`{}` URL handling, YouTube video stream preservation, domain/generic cosmetic CSS generation, and live Shields-off DOM style cleanup.
+- **Adblock Filter Engine (`NuvoraCoreUnitTest` + `AdblockEngineUnitTest`):** Shared `src/adblock/default_filters.txt` parsing, `$third-party` / type / `$domain=` scoping, exception rules (`@@`, `#@#`), wildcard/separator paths, YouTube playback/thumbnail preservation, malformed-rule skipping, and remote cache validation/sanitization.
 - **Omnibox Suggestion Engine (`NuvoraCoreUnitTest`):** English & Indonesian Quick Actions, Popular Sites quick-match, Bookmark & History matching, Netscape `bookmarks.html` parsing, and download filename traversal sanitization.
 - **Static Analysis & Packaging:** `./gradlew :app:lint`, `:app:assembleDebug`, `:app:assembleRelease` (R8 minification + resource shrinking), `aapt2 dump badging`, and `apksigner verify`.
 
@@ -33,7 +35,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - [ ] **Mid OS Tier (Android 10 – Android 13 — API 29–33):**
   - Verify `RoleManager.ROLE_BROWSER` native default-browser sheet appears when tapping *Choose* / *Set as default*, and downloads save to `Downloads` without requesting storage permissions.
 - [ ] **Current OS Tier (Android 14 / Android 15 — API 34–35):**
-  - Verify edge-to-edge display cutout (punch-hole/notch) and gesture navigation pill insets never overlap the top Omnibox bar or the `62dp` bottom navigation bar.
+  - Verify edge-to-edge display cutout (punch-hole/notch) and gesture navigation pill insets never overlap the top Omnibox bar or the `56dp` bottom navigation bar.
 - [ ] **Screen Size Matrix:**
   - **Compact screen (`320dp–360dp` width):** Bottom bar back/address/tabs/menu targets remain tappable (`44dp` hit targets) with no text clipping; New Tab 4-column shortcuts fit cleanly without horizontal overflow.
   - **Large screen (`412dp+` width / phablet):** Bottom bar and bottom menu sheet remain comfortably reachable one-handed; Tab Switcher switches cleanly from 2-column portrait cards to 3-column landscape cards.
@@ -61,7 +63,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - [ ] Type `pengaturan` or `history`: Quick Action badge appears; tapping opens the corresponding internal view and dismisses the keyboard.
 - [ ] Switch search engine pills (`Google` → `DuckDuckGo` → `Brave` → `Bing`) inside the Omnibox header and submit a search query (`enterKeyHint="go"`): search executes on the selected engine and persists across restarts.
 - [ ] Tap a text `<input>` or `<textarea>` inside an external website (e.g., `https://duckduckgo.com` or GitHub sign-in):
-  - Soft keyboard opens, Nuvora's `62dp` bottom bar hides automatically while typing into the website form so the input field has maximum vertical viewport (verify in **both portrait and landscape**), and the `62dp` bottom bar reappears as soon as the keyboard closes.
+  - Soft keyboard opens, Nuvora's `56dp` bottom bar hides automatically while typing into the website form so the input field has maximum vertical viewport (verify in **both portrait and landscape**), and the `56dp` bottom bar reappears as soon as the keyboard closes.
 
 ---
 
@@ -128,3 +130,20 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
   ```
   Verify active tab remains responsive and switching to an evicted background tab reloads it cleanly.
 - [ ] Enable Android Developer Options → **Don't keep activities**, browse a site, press Home, and reopen Nuvora from Recents: verify active tab and open non-private tab list restore cleanly.
+
+---
+
+## 12. Adblock Filter Cache, Background Refresh & Network Failure
+
+Run these checks with the debug APK (`adb shell run-as com.nuvora.browser ...` works on debug builds only).
+
+- [ ] **Cold start in airplane mode / no network:** launch Nuvora with Wi-Fi and mobile data off; browsing, Shields counter, and bundled cosmetic filtering still work and the app never shows a crash or ANR.
+- [ ] **Successful remote refresh (network on):** launch with network, wait up to ~30 seconds, then check the cache exists and is non-empty:
+  ```bash
+  adb shell run-as com.nuvora.browser ls -l files/filters
+  ```
+  Verify `remote_filters.txt` exists, is ≤ 2 MB, and the app remains responsive while it downloads.
+- [ ] **Network failure keeps last good cache:** with a valid cache present, re-launch offline; verify the cache file is unchanged and Shields still blocks known ad domains (e.g. `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js` shows as blocked in the Shields counter).
+- [ ] **Corrupt cache self-heals:** corrupt the cache (`adb shell run-as com.nuvora.browser sh -c 'echo garbage > files/filters/remote_filters.txt'`), relaunch online, and verify the browser still starts (bundled rules only) and replaces the corrupt file after refresh. Relaunch offline after corrupting to confirm bundled fallback works with no crash.
+- [ ] **Shields toggle + engine refresh:** toggle **Nuvora Shields** off/on on an already-open page and verify cosmetic ad slots are removed/re-shown without reloading the page.
+- [ ] **Rotation / back during refresh:** exit or rotate the activity while the refresh is running; verify no ANR, no crash, and the next launch is still responsive.

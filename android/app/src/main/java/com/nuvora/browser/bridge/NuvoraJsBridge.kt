@@ -203,6 +203,7 @@ class NuvoraJsBridge(
                     "https://$rawUrl"
                 }
                 val item = database.addOrUpdateBookmarkByUrl(normalized, title.ifEmpty { normalized })
+                engine.invalidateBookmarksCache()
                 engine.emitState()
                 item?.toJson() ?: JSONObject().put("ok", true)
             }
@@ -220,6 +221,7 @@ class NuvoraJsBridge(
                     "https://$rawUrl"
                 }
                 val updated = database.updateBookmark(id, title, normalized)
+                engine.invalidateBookmarksCache()
                 engine.emitState()
                 JSONObject().put("updated", updated)
             }
@@ -228,6 +230,7 @@ class NuvoraJsBridge(
                 val id = payload.optLong("id", -1L)
                 require(id >= 0L) { "Valid bookmark id is required" }
                 val deleted = database.deleteBookmark(id)
+                engine.invalidateBookmarksCache()
                 engine.emitState()
                 JSONObject().put("deleted", deleted)
             }
@@ -240,6 +243,7 @@ class NuvoraJsBridge(
                     JSONObject().put("bookmarked", false)
                 } else {
                     val nowBookmarked = database.toggleBookmark(url, title)
+                    engine.invalidateBookmarksCache()
                     engine.emitState()
                     JSONObject().put("bookmarked", nowBookmarked)
                 }
@@ -248,6 +252,7 @@ class NuvoraJsBridge(
             "importBookmarksHtml" -> {
                 val html = payload.optString("html", "")
                 val count = database.importNetscapeHtml(html)
+                engine.invalidateBookmarksCache()
                 engine.emitState()
                 JSONObject()
                     .put("ok", true)

@@ -216,7 +216,7 @@ export const MobileTabSwitcher: React.FC<MobileTabSwitcherProps> = ({
       </div>
 
       {/* Bottom One-Handed Action Bar */}
-      <footer className="h-[62px] px-4 bg-[var(--nv-bar)] border-t border-[var(--nv-border-subtle)] flex items-center justify-between gap-3">
+      <footer className="h-[56px] px-4 bg-[var(--nv-bar)] border-t border-[var(--nv-border-subtle)] flex items-center justify-between gap-3">
         <button
           type="button"
           onClick={() => onNewTab(privateView)}

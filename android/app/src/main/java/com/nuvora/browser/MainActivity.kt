@@ -37,6 +37,8 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.nuvora.browser.bridge.NuvoraJsBridge
 import com.nuvora.browser.core.AdblockEngine
+import com.nuvora.browser.core.FilterListStore
+import com.nuvora.browser.core.FilterListUpdater
 import com.nuvora.browser.core.SuggestionEngine
 import com.nuvora.browser.core.UrlPolicy
 import com.nuvora.browser.downloads.DownloadController
@@ -58,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var suggestionEngine: SuggestionEngine
     private lateinit var downloadController: DownloadController
     private lateinit var browserEngine: BrowserEngineController
+    private var filterListUpdater: FilterListUpdater? = null
 
     private val sessionToken: String by lazy { generateSessionToken() }
     private var uiReady: Boolean = false
@@ -142,6 +145,12 @@ class MainActivity : AppCompatActivity() {
         val initialIntentUrl = extractNavigableUrlFromIntent(intent)
         browserEngine.initializeTabs(savedInstanceState, initialIntentUrl)
         updateUiViewportLayout()
+
+        filterListUpdater = FilterListUpdater(this) { updatedEngine ->
+            if (browserEngineInitialized()) {
+                browserEngine.replaceAdblockEngine(updatedEngine)
+            }
+        }.also { it.updateIfStale() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -181,6 +190,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         downloadController.unregisterCompletionReceiver()
+        filterListUpdater?.shutdown()
+        filterListUpdater = null
         suggestionEngine.shutdown()
         browserEngine.onDestroy()
         uiWebView?.let { wv ->
@@ -279,7 +290,7 @@ class MainActivity : AppCompatActivity() {
         val fullUiMode = !showingExternalWeb || isUiOverlayExpanded
 
         // When typing into a form on an external website (keyboard open, no Nuvora UI overlay open),
-        // collapse the 62dp bottom bar so the website form gets 100% of the viewport above the keyboard.
+        // collapse the 56dp bottom bar so the website form gets 100% of the viewport above the keyboard.
         val hideBottomBarForWebIme = showingExternalWeb && !isUiOverlayExpanded && isImeVisible
 
         contentContainer.visibility = if (showingExternalWeb) View.VISIBLE else View.GONE
@@ -626,16 +637,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadBundledAdblockEngine(): AdblockEngine {
-        val rawText = try {
-            assets.open("filters/default_filters.txt").bufferedReader(Charsets.UTF_8).use {
-                it.readText()
-            }
-        } catch (_: Exception) {
-            ""
-        }
-        return AdblockEngine.fromFilterList(rawText)
-    }
+    private fun loadBundledAdblockEngine(): AdblockEngine = FilterListStore.loadEngine(this)
 
     private fun showToast(message: String) {
         runOnUiThread {
@@ -658,6 +660,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val BRIDGE_NAME = "NuvoraAndroid"
-        private const val MOBILE_BOTTOM_BAR_DP = 62
+        private const val MOBILE_BOTTOM_BAR_DP = 56
     }
 }
