@@ -7,7 +7,7 @@
 <h3 align="center">Explore Beyond.</h3>
 
 <p align="center">
-  A modern desktop browser built with Rust, React, TypeScript, Tailwind CSS, and Chromium WebView2.
+  A modern desktop and Android browser built with Rust, React, TypeScript, Tailwind CSS, Chromium WebView2, and Android System WebView.
 </p>
 
 <p align="center">
@@ -25,9 +25,9 @@
 
 ## About
 
-**Nuvora** is an independent desktop web browser project focused on delivering a modern, fast, and privacy-focused browsing experience.
+**Nuvora** is an independent desktop and Android web browser project focused on delivering a modern, fast, and privacy-focused browsing experience.
 
-Powered by Rust and Chromium WebView2, Nuvora combines a native desktop application core with a modern React-based interface.
+Powered by Rust and Chromium WebView2 on Windows and Kotlin with Android System WebView on Android, Nuvora combines a native application core with a shared modern React-based interface.
 
 Designed around performance, simplicity, and user experience, Nuvora aims to make everyday browsing more intuitive, efficient, and enjoyable.
 
@@ -90,7 +90,7 @@ Each release includes platform binaries and a `SHA256SUMS.txt` checksum file.
 Each release includes a `SHA256SUMS.txt` file. You can verify your download:
 
 ```powershell
-# Windows (PowerShell) — replace <version> with the release version (e.g. 1.2.0)
+# Windows (PowerShell) — replace <version> with the release version (e.g. 1.2.1)
 Get-FileHash .\Nuvora-Setup-x64-v<version>.exe -Algorithm SHA256
 Get-FileHash .\Nuvora-Android-v<version>.apk -Algorithm SHA256
 ```
@@ -152,7 +152,8 @@ sha256sum Nuvora-Android-v<version>.apk
 | Chromium WebView2 | Website rendering engine |
 | Tao | Native window management |
 | SQLite / rusqlite | Local data storage |
-| adblock-rust | Advertisement and tracker filtering |
+| adblock-rust | Advertisement and tracker filtering (desktop) |
+| Kotlin + Android System WebView | Mobile core, rendering engine, and Android filter engine |
 
 ## Architecture
 
@@ -237,12 +238,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-windows.ps
 
 ### Publishing a GitHub Release
 
-Pushing a semantic version tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs TypeScript validation, Rust tests, release compilation, Inno Setup packaging, Portable ZIP creation, and SHA-256 checksum generation before publishing the GitHub Release:
+Pushing a semantic version tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs TypeScript validation, Rust tests, release compilation, Inno Setup packaging, Portable ZIP creation, and SHA-256 checksum generation before publishing the GitHub Release. The same tag also triggers [`.github/workflows/android.yml`](.github/workflows/android.yml), which builds and publishes the production-signed Android APK (and fails if the Android signing secrets are missing):
 
 ```bash
-# Use the next unreleased semantic version (do NOT reuse v1.0.0 / v1.0.1 / v1.1.0)
-git tag v1.2.0
-git push origin v1.2.0
+# Use the next unreleased semantic version (do NOT reuse v1.0.0 / v1.0.1 / v1.1.0 / v1.2.0)
+git tag v1.2.1
+git push origin v1.2.1
 ```
 
 ---
@@ -256,7 +257,7 @@ git push origin v1.2.0
 - **Application ID:** `com.nuvora.browser`
 - **Minimum Android Version:** Android 8.0 Oreo (`minSdk = 26`)
 - **Target / Compile SDK:** Android 15 (`targetSdk = 35`, `compileSdk = 35`)
-- **Version Synchronization:** `versionName` (e.g., `1.0.0`) and `versionCode` (e.g., `10000`) are synchronized automatically from [`Cargo.toml`](Cargo.toml).
+- **Version Synchronization:** `versionName` and `versionCode` (`major * 10000 + minor * 100 + patch`, e.g., `1.2.1` → `10201`) are read automatically from [`Cargo.toml`](Cargo.toml).
 
 ### Mobile Architecture
 
@@ -268,7 +269,9 @@ Nuvora Mobile (android/)
 │   ├── BrowserEngineController — Multi-tab Android System WebView lifecycle, SSL enforcement, HTML5 fullscreen video
 │   ├── NuvoraJsBridge         — Token-authenticated, origin-restricted JSON RPC bridge (UI WebView only)
 │   ├── UrlPolicy              — Omnibox URL/search resolver, tracking parameter sanitizer, HTTPS upgrade, intent guard
-│   ├── AdblockEngine          — Network & cosmetic ad/tracker filter consuming shared src/adblock/default_filters.txt
+│   ├── AdblockEngine          — Network & cosmetic filter engine with exception, resource-type, third-party & domain scoping
+│   ├── FilterListStore        — Bundled filter loading plus validated, sanitized on-device cache
+│   ├── FilterListUpdater      — HTTPS-only 7-day background filter refresh with bundled/last-good fallback
 │   ├── SuggestionEngine       — Quick Actions, Popular Sites, Bookmarks, History & live search autocomplete
 │   ├── DownloadController     — Validated Android DownloadManager integration & live status queries
 │   └── NuvoraDatabase         — Persistent SQLite storage (bookmarks, history, settings, sessions, downloads)
@@ -354,6 +357,8 @@ cd android
 .\gradlew.bat :app:assembleRelease
 ```
 
+> Without all four signing variables above set, local `:app:assembleRelease` falls back to the debug keystore (`PRODUCTION_SIGNED=false`) for local testing only; never distribute that APK. Tag releases in CI set `NUVORA_REQUIRE_PRODUCTION_SIGNING=1` and fail instead of falling back.
+
 3. **GitHub Actions CI Signing (required for public release tags):** Configure these encrypted repository secrets (Settings → Secrets and variables → Actions) for [`.github/workflows/android.yml`](.github/workflows/android.yml):
    - `NUVORA_KEYSTORE_BASE64` — your release `.jks`/`.keystore` file, base64-encoded (PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes('nuvora-release.jks'))`; Linux/macOS: `base64 -w0 nuvora-release.jks`).
    - `NUVORA_KEYSTORE_PASSWORD` — keystore password.
@@ -377,13 +382,13 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 Or copy `app-debug.apk` directly to your Android device, tap it in your Files app, and allow installation when prompted.
 
-Before publishing a public Android release, complete the full manual hardware verification protocol in [**`android/DEVICE_QA_CHECKLIST.md`**](android/DEVICE_QA_CHECKLIST.md) (covering Android 8–15, compact & large screens, keyboard/IME focus, multi-tab hibernation, private tabs, SSL/intent security, downloads, fullscreen HTML5 video, rotation, and low-memory resilience).
+Before publishing a public Android release, complete the full manual hardware verification protocol in [**`android/DEVICE_QA_CHECKLIST.md`**](android/DEVICE_QA_CHECKLIST.md) (covering Android 8–15, compact & large screens, keyboard/IME focus, multi-tab hibernation, private tabs, SSL/intent security, downloads, fullscreen HTML5 video, rotation, low-memory resilience, and background filter-list refresh/offline-failure handling).
 
 ### Known Mobile Limitations & Privacy Notes
 
-- **Strictly Local Device Storage (`allowBackup="false"`):** Android cloud Auto Backup is disabled so `nuvora_mobile.db` (bookmarks, browsing history, settings, downloads) and WebView site storage are never uploaded automatically to third-party cloud backups.
+- **Strictly Local Device Storage (`allowBackup="false"`, `dataExtractionRules`, `fullBackupContent="false"`):** Android cloud Auto Backup and Android 12+ device-to-device transfer are disabled so `nuvora_mobile.db` (bookmarks, browsing history, settings, downloads), the downloaded filter cache, and WebView site storage are never uploaded automatically to third-party cloud backups.
 - **Private Browsing & Cookie Storage:** Private tabs never write visited URLs to Nuvora's SQLite history, persisted session state, or `onSaveInstanceState` bundles across cold process death; they disable WebView disk cache and remote search autocomplete queries, block third-party cookies by default, and clear session cookies when all private tabs close. Because Android System WebView shares a single process-wide `CookieManager` instance across `WebView` instances on older Android releases, persistent first-party cookies set during a session can remain until **Settings → Shields & Privacy → Clear all data** is executed.
-- **Adblock Scope on Android WebView:** `AdblockEngine` intercepts sub-resource requests (`shouldInterceptRequest`) against Nuvora's bundled filter list and injects domain/generic cosmetic CSS rules, without requiring custom VPN/root hooks. Advanced procedural JS scriptlets and desktop WebView2 frame-cancellation hooks remain desktop-specific.
+- **Adblock Scope on Android WebView:** `AdblockEngine` intercepts sub-resource requests (`shouldInterceptRequest`) against Nuvora's bundled filter list merged with an optional, validated on-device cache, and injects cosmetic CSS rules from the bundled list and domain-scoped rules from the cache, without requiring custom VPN/root hooks. `FilterListUpdater` refreshes the cache from HTTPS-only sources at most once every 7 days (responses are capped per source and in the cache; remote lists are sanitized to domain-anchored network rules, exception rules, and domain-scoped cosmetic rules), and any offline, network, or validation failure keeps the bundled list and last good cache. Unsupported filter options are skipped rather than approximated, generic cosmetic rules from remote lists are ignored, and advanced procedural JS scriptlets plus desktop WebView2 frame-cancellation hooks remain desktop-specific.
 - **Downloads:** Direct HTTP/HTTPS downloads are handled via Android `DownloadManager` and saved to the device's public `Downloads` folder; `blob:` and `data:` URLs generated purely in-memory by client-side web apps display an explicit unsupported notice rather than failing silently.
 - **Low-Memory Tab Hibernation:** To prevent renderer OOM crashes on 2 GB–3 GB Android devices, Nuvora keeps at most 5 live `WebView` instances active in RAM simultaneously (evicting older background tabs on an LRU basis or when Android dispatches `onTrimMemory`, and recovering cleanly via `onRenderProcessGone`). Hibernated background tabs reload seamlessly when re-selected.
 

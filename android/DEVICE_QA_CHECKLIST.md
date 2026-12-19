@@ -4,7 +4,7 @@
 **Supported OS Range:** Android 8.0 Oreo (`API 26`) through Android 15 (`API 35`)  
 **Target Build:** `v1.2.1` (`versionCode = 10201`)
 
-> Scope: debug APK built from the uncommitted v1.2.1 working tree. This list is the required real-device gate before promoting to a release candidate.
+> Scope: debug APK built from the v1.2.1 working tree. This list is the required real-device gate before promoting to a release candidate.
 
 ---
 
