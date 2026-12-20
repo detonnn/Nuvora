@@ -6,8 +6,10 @@
 //! - Domain-specific + live DOM generic cosmetic CSS injection
 use crate::adblock::AdBlocker;
 use crate::browser::{omnibox, UserEvent};
+use crate::storage::Storage;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tao::event_loop::EventLoopProxy;
 use wry::WebView;
 
@@ -232,26 +234,29 @@ fn emit_download_update(
         } else {
             String::new()
         };
-        let (status, error) = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-            ("completed", String::new())
-        } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
-            let _ = op.InterruptReason(&mut reason);
-            let error = if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
-                "Download canceled"
-            } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
-                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
-                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
-                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
-            {
-                "Network error while downloading"
+        let (status, error): (&'static str, String) =
+            if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                ("completed", String::new())
+            } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+                let _ = op.InterruptReason(&mut reason);
+                if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                    ("cancelled", "Download canceled".to_string())
+                } else {
+                    let error = if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+                        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+                        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+                        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
+                    {
+                        "Network error while downloading"
+                    } else {
+                        "Download failed"
+                    };
+                    ("failed", error.to_string())
+                }
             } else {
-                "Download failed"
+                ("running", String::new())
             };
-            ("failed", error.to_string())
-        } else {
-            ("running", String::new())
-        };
         let _ = proxy.send_event(UserEvent::DownloadUpdated {
             id,
             bytes_received: bytes,
@@ -272,6 +277,7 @@ pub fn attach_chromium_hooks(
     webview: &WebView,
     blocker: Arc<AdBlocker>,
     adblock_enabled: Arc<AtomicBool>,
+    storage: Arc<Mutex<Storage>>,
     proxy: EventLoopProxy<UserEvent>,
 ) {
     attach_accelerator_shortcuts(webview, proxy.clone(), false);
@@ -478,9 +484,10 @@ pub fn attach_chromium_hooks(
             &mut req_token,
         );
 
-        // 4. Track downloads (start, live progress, completion/failure, saved path)
+        // 4. Track downloads (start, live progress, completion/failure/cancel, saved path)
         if let Ok(webview4) = core.cast::<ICoreWebView2_4>() {
             let p_dl = proxy;
+            let st_dl = storage;
             let mut dl_token = 0i64;
             let _ = webview4.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
@@ -497,7 +504,7 @@ pub fn attach_chromium_hooks(
                         String::new()
                     };
                     let mut path_pw = PWSTR::null();
-                    let path = if args.ResultFilePath(&mut path_pw).is_ok() {
+                    let mut path = if args.ResultFilePath(&mut path_pw).is_ok() {
                         take_pwstr(path_pw)
                     } else {
                         String::new()
@@ -510,11 +517,64 @@ pub fn attach_chromium_hooks(
                     };
                     let mut total = 0i64;
                     let _ = op.TotalBytesToReceive(&mut total);
-                    let file_name = std::path::Path::new(&path)
+                    let mut file_name = Path::new(&path)
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "download".to_string());
+
+                    // Honor the user's download folder and avoid overwriting duplicate filenames.
+                    let (configured, reserved_paths) = st_dl
+                        .lock()
+                        .ok()
+                        .map(|g| {
+                            let configured = g.load_settings().download_dir;
+                            let reserved = g
+                                .list_downloads()
+                                .into_iter()
+                                .filter(|d| d.status == "running" || d.status == "pending")
+                                .filter(|d| !d.path.trim().is_empty())
+                                .map(|d| PathBuf::from(d.path))
+                                .collect::<Vec<_>>();
+                            (configured, reserved)
+                        })
+                        .unwrap_or_default();
+                    let default_parent = Path::new(&path)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(PathBuf::from);
+                    let preferred_parent = if configured.trim().is_empty() {
+                        default_parent.clone()
+                    } else {
+                        let p = PathBuf::from(configured.trim());
+                        p.is_absolute().then_some(p)
+                    };
+                    let target_parent = preferred_parent
+                        .filter(|p| {
+                            std::fs::create_dir_all(p).is_ok() && p.is_dir()
+                        })
+                        .or(default_parent)
+                        .unwrap_or_else(crate::downloads::default_downloads_dir);
+                    let target = crate::downloads::unique_download_path_avoiding(
+                        &target_parent,
+                        &file_name,
+                        &reserved_paths,
+                    );
+                    let target_str = target.to_string_lossy().into_owned();
+                    if target_str != path
+                        && args
+                            .SetResultFilePath(&HSTRING::from(target_str.as_str()))
+                            .is_ok()
+                    {
+                        path = target_str;
+                        if let Some(name) = Path::new(&path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                        {
+                            file_name = name;
+                        }
+                    }
+
                     let id = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
                     let _ = p_dl.send_event(UserEvent::DownloadStarted {
                         id,
@@ -561,6 +621,7 @@ pub fn attach_chromium_hooks(
     _webview: &WebView,
     _blocker: Arc<AdBlocker>,
     _adblock_enabled: Arc<AtomicBool>,
+    _storage: Arc<Mutex<Storage>>,
     _proxy: EventLoopProxy<UserEvent>,
 ) {
 }

@@ -14,6 +14,7 @@ import type {
   DownloadItem,
   HistoryItem,
   ImportResult,
+  PulseSettings,
   SuggestionItem,
 } from '../types/browser';
 
@@ -53,7 +54,11 @@ export type AndroidBridgeAction =
   | 'getDownloads'
   | 'clearDownloads'
   | 'shareCurrentPage'
-  | 'getBrowserVersion';
+  | 'getBrowserVersion'
+  | 'getPulseSettings'
+  | 'updatePulseSettings'
+  | 'testPulseNotification'
+  | 'openPulseNotificationSettings';
 
 interface BridgeResponseEnvelope<T = unknown> {
   requestId: string;
@@ -74,12 +79,14 @@ declare global {
     __nuvoraPushState?: (state: BrowserState) => void;
     __nuvoraLiveSuggestions?: (payload: { query: string; items: SuggestionItem[] }) => void;
     __nuvoraHandleBack?: () => boolean;
+    __nuvoraPulseState?: (settings: PulseSettings) => void;
   }
 }
 
 const pendingCalls = new Map<string, PendingCall>();
 const stateListeners = new Set<(state: BrowserState) => void>();
 const liveSuggestionListeners = new Set<(payload: { query: string; items: SuggestionItem[] }) => void>();
+const pulseSettingsListeners = new Set<(settings: PulseSettings) => void>();
 let backInterceptor: (() => boolean) | null = null;
 let latestAndroidState: BrowserState | null = null;
 let reqSeq = 0;
@@ -122,6 +129,13 @@ function ensureBridgeGlobals(): void {
       return backInterceptor();
     }
     return false;
+  };
+
+  window.__nuvoraPulseState = (settings) => {
+    if (!settings) return;
+    for (const listener of pulseSettingsListeners) {
+      listener(settings);
+    }
   };
 }
 
@@ -198,6 +212,14 @@ export function setAndroidBackHandler(handler: (() => boolean) | null): void {
   backInterceptor = handler;
 }
 
+export function subscribePulseSettings(listener: (settings: PulseSettings) => void): () => void {
+  ensureBridgeGlobals();
+  pulseSettingsListeners.add(listener);
+  return () => {
+    pulseSettingsListeners.delete(listener);
+  };
+}
+
 /**
  * Strongly typed convenience facade for Nuvora Mobile native operations.
  */
@@ -266,4 +288,14 @@ export const androidBrowser = {
   clearDownloads: () => invokeAndroidBridge<{ ok: boolean }>('clearDownloads'),
   shareCurrentPage: () => invokeAndroidBridge<{ ok: boolean }>('shareCurrentPage'),
   getBrowserVersion: () => invokeAndroidBridge<BrowserVersionInfo>('getBrowserVersion'),
+  getPulseSettings: () => invokeAndroidBridge<PulseSettings>('getPulseSettings'),
+  updatePulseSettings: (settings: PulseSettings) =>
+    invokeAndroidBridge<PulseSettings>(
+      'updatePulseSettings',
+      settings as unknown as Record<string, unknown>
+    ),
+  testPulseNotification: () =>
+    invokeAndroidBridge<{ ok: boolean; error?: string }>('testPulseNotification'),
+  openPulseNotificationSettings: () =>
+    invokeAndroidBridge<{ ok: boolean }>('openPulseNotificationSettings'),
 };

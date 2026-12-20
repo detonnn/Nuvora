@@ -1602,9 +1602,10 @@ dependencies = [
 
 [[package]]
 name = "nuvora"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adblock",
+ "getrandom 0.2.17",
  "reqwest",
  "rusqlite",
  "serde",

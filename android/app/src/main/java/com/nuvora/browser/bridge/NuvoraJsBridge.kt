@@ -10,6 +10,7 @@ import com.nuvora.browser.core.UrlPolicy
 import com.nuvora.browser.downloads.DownloadController
 import com.nuvora.browser.engine.BrowserEngineController
 import com.nuvora.browser.model.AppSettings
+import com.nuvora.browser.pulse.PulseController
 import com.nuvora.browser.storage.NuvoraDatabase
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,6 +33,7 @@ class NuvoraJsBridge(
     private val database: NuvoraDatabase,
     private val suggestionEngine: SuggestionEngine,
     private val downloadController: DownloadController,
+    private val pulseController: PulseController,
     private val onOverlayExpandedChanged: (Boolean, Boolean) -> Unit,
     private val onRequestDefaultBrowserRole: () -> Boolean,
     private val onShareUrl: (String, String) -> Unit,
@@ -51,7 +53,7 @@ class NuvoraJsBridge(
         val action = parsed.optString("action", "").trim()
         val payload = parsed.optJSONObject("payload") ?: JSONObject()
 
-        if (incomingToken != sessionToken || action.isEmpty()) {
+        if (action.isEmpty() || !UrlPolicy.constantTimeEquals(incomingToken, sessionToken)) {
             if (requestId.isNotEmpty()) {
                 sendResponse(requestId, ok = false, data = null, error = "Unauthorized bridge message")
             }
@@ -60,8 +62,7 @@ class NuvoraJsBridge(
 
         mainHandler.post {
             val uiWv = uiWebViewProvider() ?: return@post
-            val currentUiOrigin = uiWv.url.orEmpty()
-            if (!currentUiOrigin.startsWith(UrlPolicy.TRUSTED_UI_ORIGIN)) {
+            if (!UrlPolicy.isTrustedUiUrl(uiWv.url)) {
                 sendResponse(requestId, ok = false, data = null, error = "Untrusted UI origin")
                 return@post
             }
@@ -350,6 +351,14 @@ class NuvoraJsBridge(
                     .put("productionSigned", BuildConfig.PRODUCTION_SIGNED)
                     .put("webViewPackage", WebView.getCurrentWebViewPackage()?.versionName ?: "System WebView")
             }
+
+            "getPulseSettings" -> pulseController.stateJson()
+
+            "updatePulseSettings" -> pulseController.updateSettings(payload)
+
+            "testPulseNotification" -> pulseController.sendTestNotification()
+
+            "openPulseNotificationSettings" -> pulseController.openSystemNotificationSettings()
 
             else -> throw IllegalArgumentException("Unknown Nuvora bridge action: $action")
         }

@@ -11,13 +11,25 @@ import type {
   BookmarkItem,
   BrowserVersionInfo,
   DetectedBrowser,
+  DownloadActionResult,
   DownloadItem,
+  DownloadLocation,
   HistoryItem,
   ImportResult,
+  PulseSettings,
   SuggestionItem,
 } from '../types/browser';
 import { androidBrowser } from './androidBridge';
 import { DEFAULT_SETTINGS } from './ipc';
+
+const API_TOKEN_HEADER = 'X-Nuvora-Api-Token';
+
+function desktopApiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const token = typeof window !== 'undefined' ? window.__NUVORA_API_TOKEN : undefined;
+  const headers = new Headers(init?.headers);
+  if (token) headers.set(API_TOKEN_HEADER, token);
+  return fetch(input, { ...init, headers });
+}
 
 export const nuvoraApi = {
   async getSettings(): Promise<AppSettings> {
@@ -25,7 +37,7 @@ export const nuvoraApi = {
       const cfg = await androidBrowser.getSettings();
       return { ...DEFAULT_SETTINGS, ...cfg };
     }
-    const cfg = await fetch('/api/settings').then((r) => r.json());
+    const cfg = await desktopApiFetch('/api/settings').then((r) => r.json());
     return { ...DEFAULT_SETTINGS, ...cfg };
   },
 
@@ -34,7 +46,7 @@ export const nuvoraApi = {
       const saved = await androidBrowser.updateSettings(next);
       return { ...DEFAULT_SETTINGS, ...saved };
     }
-    await fetch('/api/settings', {
+    await desktopApiFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(next),
@@ -56,14 +68,14 @@ export const nuvoraApi = {
     if (isAndroid()) {
       return (await androidBrowser.getSuggestions(query)) || [];
     }
-    return (await fetch(`/api/suggest?q=${encodeURIComponent(query)}`).then((r) => r.json())) || [];
+    return (await desktopApiFetch(`/api/suggest?q=${encodeURIComponent(query)}`).then((r) => r.json())) || [];
   },
 
   async getBookmarks(): Promise<BookmarkItem[]> {
     if (isAndroid()) {
       return (await androidBrowser.getBookmarks()) || [];
     }
-    return (await fetch('/api/bookmarks').then((r) => r.json())) || [];
+    return (await desktopApiFetch('/api/bookmarks').then((r) => r.json())) || [];
   },
 
   async addBookmark(url: string, title: string): Promise<void> {
@@ -71,7 +83,7 @@ export const nuvoraApi = {
       await androidBrowser.addBookmark(url, title);
       return;
     }
-    await fetch('/api/bookmarks/add', {
+    await desktopApiFetch('/api/bookmarks/add', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, title }),
@@ -83,7 +95,7 @@ export const nuvoraApi = {
       await androidBrowser.updateBookmark(id, title, url);
       return;
     }
-    await fetch('/api/bookmarks/update', {
+    await desktopApiFetch('/api/bookmarks/update', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, title, url }),
@@ -95,7 +107,7 @@ export const nuvoraApi = {
       await androidBrowser.removeBookmark(id);
       return;
     }
-    await fetch('/api/bookmarks/delete', { method: 'POST', body: String(id) });
+    await desktopApiFetch('/api/bookmarks/delete', { method: 'POST', body: String(id) });
   },
 
   async getHistory(query = ''): Promise<HistoryItem[]> {
@@ -104,7 +116,7 @@ export const nuvoraApi = {
         ? (await androidBrowser.searchHistory(query.trim())) || []
         : (await androidBrowser.getHistory()) || [];
     }
-    const list: HistoryItem[] = (await fetch('/api/history').then((r) => r.json())) || [];
+    const list: HistoryItem[] = (await desktopApiFetch('/api/history').then((r) => r.json())) || [];
     const q = query.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -117,7 +129,7 @@ export const nuvoraApi = {
       await androidBrowser.removeHistoryItem(id);
       return;
     }
-    await fetch('/api/history/delete', { method: 'POST', body: String(id) });
+    await desktopApiFetch('/api/history/delete', { method: 'POST', body: String(id) });
   },
 
   async clearHistory(): Promise<void> {
@@ -125,7 +137,7 @@ export const nuvoraApi = {
       await androidBrowser.clearHistory();
       return;
     }
-    await fetch('/api/history/clear', { method: 'POST' });
+    await desktopApiFetch('/api/history/clear', { method: 'POST' });
   },
 
   async clearBrowsingData(opts?: {
@@ -138,7 +150,7 @@ export const nuvoraApi = {
       return;
     }
     if (opts?.history !== false) {
-      await fetch('/api/history/clear', { method: 'POST' });
+      await desktopApiFetch('/api/history/clear', { method: 'POST' });
     }
   },
 
@@ -146,14 +158,14 @@ export const nuvoraApi = {
     if (isAndroid()) {
       return [];
     }
-    return (await fetch('/api/import/detect').then((r) => r.json())) || [];
+    return (await desktopApiFetch('/api/import/detect').then((r) => r.json())) || [];
   },
 
   async runBrowserImport(browserId: string, importHistory: boolean): Promise<ImportResult> {
     if (isAndroid()) {
       return { ok: false, error: 'Desktop profile scan is not applicable on Android.' };
     }
-    return await fetch('/api/import/run', {
+    return await desktopApiFetch('/api/import/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ browser_id: browserId, import_history: importHistory }),
@@ -164,7 +176,7 @@ export const nuvoraApi = {
     if (isAndroid()) {
       return await androidBrowser.importBookmarksHtml(html);
     }
-    return await fetch('/api/import/html', {
+    return await desktopApiFetch('/api/import/html', {
       method: 'POST',
       headers: { 'Content-Type': 'text/html; charset=utf-8' },
       body: html,
@@ -175,14 +187,14 @@ export const nuvoraApi = {
     if (isAndroid()) {
       return await androidBrowser.requestDefaultBrowser();
     }
-    return await fetch('/api/system/default-browser', { method: 'POST' }).then((r) => r.json());
+    return await desktopApiFetch('/api/system/default-browser', { method: 'POST' }).then((r) => r.json());
   },
 
   async getDownloads(): Promise<DownloadItem[]> {
     if (isAndroid()) {
       return (await androidBrowser.getDownloads()) || [];
     }
-    return (await fetch('/api/downloads').then((r) => r.json())) || [];
+    return (await desktopApiFetch('/api/downloads').then((r) => r.json())) || [];
   },
 
   async requestDownload(url: string): Promise<DownloadItem | null> {
@@ -197,12 +209,71 @@ export const nuvoraApi = {
       await androidBrowser.clearDownloads();
       return;
     }
-    await fetch('/api/downloads/clear', { method: 'POST' });
+    await desktopApiFetch('/api/downloads/clear', { method: 'POST' });
   },
 
-  async openDownloadsFolder(): Promise<void> {
-    if (isAndroid()) return;
-    await fetch('/api/downloads/open-folder', { method: 'POST' });
+  async openDownloadsFolder(): Promise<DownloadActionResult> {
+    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/open-folder', { method: 'POST' }).then((r) => r.json());
+  },
+
+  async openDownloadFile(id: number, confirmed = false): Promise<DownloadActionResult> {
+    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/open-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, confirm: confirmed }),
+    }).then((r) => r.json());
+  },
+
+  async showDownloadInFolder(id: number): Promise<DownloadActionResult> {
+    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/show-in-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    }).then((r) => r.json());
+  },
+
+  async removeDownloadFromHistory(id: number): Promise<DownloadActionResult> {
+    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    }).then((r) => r.json());
+  },
+
+  async deleteDownloadFile(id: number): Promise<DownloadActionResult> {
+    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/delete-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, confirm: true }),
+    }).then((r) => r.json());
+  },
+
+  async retryDownload(id: number): Promise<DownloadActionResult> {
+    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    }).then((r) => r.json());
+  },
+
+  async getDownloadsLocation(): Promise<DownloadLocation | null> {
+    if (isAndroid()) return null;
+    return await desktopApiFetch('/api/downloads/location').then((r) => r.json());
+  },
+
+  async setDownloadsLocation(path: string): Promise<DownloadLocation> {
+    if (isAndroid()) return { path: '', default_path: '', using_default: true, ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/location', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path }),
+    }).then((r) => r.json());
   },
 
   async getBrowserVersion(): Promise<BrowserVersionInfo> {
@@ -223,5 +294,28 @@ export const nuvoraApi = {
       return;
     }
     window.location.href = url;
+  },
+
+  async getPulseSettings(): Promise<PulseSettings> {
+    if (!isAndroid()) {
+      throw new Error('Nuvora Pulse is only available on Android');
+    }
+    return await androidBrowser.getPulseSettings();
+  },
+
+  async updatePulseSettings(next: PulseSettings): Promise<PulseSettings> {
+    if (!isAndroid()) return next;
+    return await androidBrowser.updatePulseSettings(next);
+  },
+
+  async sendPulseTestNotification(): Promise<{ ok: boolean; error?: string }> {
+    if (!isAndroid()) return { ok: false, error: 'Nuvora Pulse is only available on Android' };
+    return await androidBrowser.testPulseNotification();
+  },
+
+  async openPulseNotificationSettings(): Promise<void> {
+    if (isAndroid()) {
+      await androidBrowser.openPulseNotificationSettings();
+    }
   },
 };

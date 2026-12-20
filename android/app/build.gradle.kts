@@ -35,6 +35,28 @@ fun computeVersionCode(semver: String): Int {
 val nuvoraVersionName = readNuvoraProjectVersion()
 val nuvoraVersionCode = computeVersionCode(nuvoraVersionName)
 
+fun buildConfigString(raw: String): String =
+    "\"" + raw.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fun readPulseSetting(envName: String, propertyName: String, defaultValue: String): String {
+    val envValue = System.getenv(envName)?.trim()
+    if (!envValue.isNullOrEmpty()) return envValue
+    val propValue = providers.gradleProperty(propertyName).orNull?.trim()
+    if (!propValue.isNullOrEmpty()) return propValue
+    return defaultValue
+}
+
+val pulseFeedUrl = readPulseSetting(
+    "NUVORA_PULSE_FEED_URL",
+    "nuvora.pulse.feedUrl",
+    "https://raw.githubusercontent.com/detonnn/Nuvora/main/pulse-feed.json"
+)
+val pulseReleasesApiUrl = readPulseSetting(
+    "NUVORA_PULSE_RELEASES_URL",
+    "nuvora.pulse.releasesUrl",
+    "https://api.github.com/repos/detonnn/Nuvora/releases/latest"
+)
+
 val releaseKeystorePath = System.getenv("NUVORA_KEYSTORE_PATH")?.trim().orEmpty()
 val releaseKeystorePassword = System.getenv("NUVORA_KEYSTORE_PASSWORD").orEmpty()
 val releaseKeyAlias = System.getenv("NUVORA_KEY_ALIAS")?.trim().orEmpty()
@@ -67,6 +89,8 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("Boolean", "PRODUCTION_SIGNED", hasProductionSigning.toString())
+        buildConfigField("String", "PULSE_FEED_URL", buildConfigString(pulseFeedUrl))
+        buildConfigField("String", "PULSE_RELEASES_API_URL", buildConfigString(pulseReleasesApiUrl))
     }
 
     signingConfigs {
@@ -170,6 +194,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.webkit:webkit:1.12.1")
+    implementation("androidx.work:work-runtime:2.10.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

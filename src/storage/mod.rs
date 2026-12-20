@@ -1,4 +1,4 @@
-//! SQLite: settings, history, bookmarks, session tabs, dan pengaturan Shields per-situs.
+//! SQLite: settings, history, bookmarks, session tabs, downloads, dan pengaturan Shields per-situs.
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -24,6 +24,21 @@ CREATE TABLE IF NOT EXISTS kv_store(
     key TEXT PRIMARY KEY,
     val TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS downloads(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    path TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT '',
+    bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+    bytes_total INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    checksum TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_downloads_created_at ON downloads(created_at DESC, id DESC);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +76,7 @@ pub struct AppSettings {
     pub clear_on_exit: bool,
     pub trackers_blocked: u64,
     pub onboarding_completed: bool,
+    pub download_dir: String,
 }
 
 impl Default for AppSettings {
@@ -91,6 +107,7 @@ impl Default for AppSettings {
             clear_on_exit: false,
             trackers_blocked: 0,
             onboarding_completed: false,
+            download_dir: String::new(),
         }
     }
 }
@@ -108,6 +125,39 @@ pub struct BookmarkItem {
     pub id: i64,
     pub url: String,
     pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRecord {
+    pub id: i64,
+    pub url: String,
+    pub file_name: String,
+    pub path: String,
+    pub mime_type: String,
+    pub bytes_downloaded: i64,
+    pub bytes_total: i64,
+    pub status: String,
+    pub error: String,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+    pub checksum: Option<String>,
+}
+
+fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    Ok(DownloadRecord {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        file_name: row.get(2)?,
+        path: row.get(3)?,
+        mime_type: row.get(4)?,
+        bytes_downloaded: row.get(5)?,
+        bytes_total: row.get(6)?,
+        status: row.get(7)?,
+        error: row.get(8)?,
+        created_at: row.get(9)?,
+        completed_at: row.get(10)?,
+        checksum: row.get(11)?,
+    })
 }
 
 pub struct Storage {
@@ -308,6 +358,156 @@ impl Storage {
         }
         out
     }
+
+    pub fn insert_download(
+        &self,
+        url: &str,
+        file_name: &str,
+        path: &str,
+        mime_type: &str,
+        bytes_total: i64,
+        created_at: i64,
+    ) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO downloads(url,file_name,path,mime_type,bytes_downloaded,bytes_total,status,error,created_at)
+             VALUES(?1,?2,?3,?4,0,?5,'running','',?6)",
+            params![
+                url,
+                file_name,
+                path,
+                mime_type,
+                bytes_total.max(0),
+                created_at
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_download(
+        &self,
+        id: i64,
+        bytes_downloaded: i64,
+        bytes_total: i64,
+        status: &str,
+        path: &str,
+        error: &str,
+        completed_at: Option<i64>,
+    ) -> rusqlite::Result<bool> {
+        self.conn
+            .execute(
+                "UPDATE downloads SET
+                    bytes_downloaded=?1,
+                    bytes_total=?2,
+                    status=?3,
+                    path=CASE WHEN ?4 <> '' THEN ?4 ELSE path END,
+                    error=?5,
+                    completed_at=COALESCE(?6, completed_at)
+                 WHERE id=?7",
+                params![
+                    bytes_downloaded.max(0),
+                    bytes_total.max(0),
+                    status,
+                    path,
+                    error,
+                    completed_at,
+                    id
+                ],
+            )
+            .map(|n| n > 0)
+    }
+
+    pub fn get_download(&self, id: i64) -> Option<DownloadRecord> {
+        self.conn
+            .query_row(
+                "SELECT id,url,file_name,path,mime_type,bytes_downloaded,bytes_total,status,error,created_at,completed_at,checksum
+                 FROM downloads WHERE id=?1",
+                params![id],
+                row_to_download,
+            )
+            .ok()
+    }
+
+    pub fn list_downloads(&self) -> Vec<DownloadRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id,url,file_name,path,mime_type,bytes_downloaded,bytes_total,status,error,created_at,completed_at,checksum
+             FROM downloads ORDER BY created_at DESC, id DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], row_to_download)
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn delete_download(&self, id: i64) -> bool {
+        // Defense in depth: active downloads can never be silently removed from history.
+        self.conn
+            .execute(
+                "DELETE FROM downloads WHERE id=?1 AND status NOT IN ('running','pending')",
+                params![id],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn clear_finished_downloads(&self) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM downloads WHERE status NOT IN ('running','pending')",
+                [],
+            )
+            .unwrap_or(0)
+    }
+
+    pub fn mark_download_missing(&self, id: i64) {
+        let _ = self.conn.execute(
+            "UPDATE downloads SET status='missing', error='File no longer exists at its saved location.' WHERE id=?1",
+            params![id],
+        );
+    }
+
+    /// Startup recovery: never auto-restarts unfinished downloads, and flags missing completed files.
+    pub fn recover_downloads(&self) {
+        let _ = self.conn.execute(
+            "UPDATE downloads
+             SET status='interrupted',
+                 error=CASE WHEN error='' THEN 'Download interrupted when Nuvora closed' ELSE error END
+             WHERE status IN ('running','pending')",
+            [],
+        );
+        self.reconcile_download_files();
+    }
+
+    /// Re-checks completed/missing rows against disk; updates only rows whose file state changed.
+    pub fn reconcile_download_files(&self) {
+        let mut rows = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id,status,path FROM downloads WHERE status IN ('completed','missing')",
+        ) {
+            if let Ok(mapped) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                rows.extend(mapped.filter_map(Result::ok));
+            }
+        }
+        for (id, status, path) in rows {
+            let exists = !path.trim().is_empty() && Path::new(&path).is_file();
+            if status == "completed" && !exists {
+                self.mark_download_missing(id);
+            } else if status == "missing" && exists {
+                let _ = self.conn.execute(
+                    "UPDATE downloads SET status='completed', error='' WHERE id=?1",
+                    params![id],
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -357,5 +557,141 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn temp_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "nuvora_storage_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("nuvora.db");
+        (dir, db)
+    }
+
+    #[test]
+    fn persists_download_lifecycle_and_recovers_on_reopen() {
+        let (dir, db_path) = temp_db("downloads");
+        let kept = dir.join("kept.pdf");
+        let gone = dir.join("gone.zip");
+        std::fs::write(&kept, b"pdf").unwrap();
+        std::fs::write(&gone, b"zip").unwrap();
+
+        let (running_id, pending_id, completed_id, missing_id);
+        {
+            let store = Storage::open(&db_path).unwrap();
+            running_id = store
+                .insert_download("https://example.com/a.bin", "a.bin", "C:\\Downloads\\a.bin", "application/octet-stream", 100, 1_700_000_000)
+                .unwrap();
+            pending_id = store
+                .insert_download("https://example.com/b.bin", "b.bin", "C:\\Downloads\\b.bin", "", 0, 1_700_000_001)
+                .unwrap();
+            completed_id = store
+                .insert_download("https://example.com/kept.pdf", "kept.pdf", kept.to_string_lossy().as_ref(), "application/pdf", 3, 1_700_000_002)
+                .unwrap();
+            missing_id = store
+                .insert_download("https://example.com/gone.zip", "gone.zip", gone.to_string_lossy().as_ref(), "application/zip", 3, 1_700_000_003)
+                .unwrap();
+            assert!(store
+                .update_download(
+                    completed_id,
+                    3,
+                    3,
+                    "completed",
+                    kept.to_string_lossy().as_ref(),
+                    "",
+                    Some(1_700_000_010)
+                )
+                .unwrap());
+            assert!(store
+                .update_download(
+                    missing_id,
+                    3,
+                    3,
+                    "completed",
+                    gone.to_string_lossy().as_ref(),
+                    "",
+                    Some(1_700_000_011)
+                )
+                .unwrap());
+            assert_eq!(store.list_downloads().len(), 4);
+        }
+        std::fs::remove_file(&gone).unwrap();
+        {
+            let reopened = Storage::open(&db_path).unwrap();
+            reopened.recover_downloads();
+            let list = reopened.list_downloads();
+            // Restored newest-first with no duplicates.
+            assert_eq!(list.len(), 4);
+            let running = reopened.get_download(running_id).unwrap();
+            assert_eq!(running.status, "interrupted");
+            assert!(running.error.contains("interrupted"));
+            assert_eq!(reopened.get_download(pending_id).unwrap().status, "interrupted");
+            let completed = reopened.get_download(completed_id).unwrap();
+            assert_eq!(completed.status, "completed");
+            assert_eq!(completed.completed_at, Some(1_700_000_010));
+            assert_eq!(completed.bytes_downloaded, 3);
+            let missing = reopened.get_download(missing_id).unwrap();
+            assert_eq!(missing.status, "missing");
+            assert!(missing.error.contains("no longer exists"));
+
+            // A moved file is detected as missing; restoring it re-completes the row.
+            let moved = dir.join("gone-moved.zip");
+            std::fs::rename(dir.join("kept.pdf"), &moved).unwrap();
+            reopened.reconcile_download_files();
+            assert_eq!(reopened.get_download(completed_id).unwrap().status, "missing");
+            std::fs::rename(&moved, dir.join("kept.pdf")).unwrap();
+            reopened.reconcile_download_files();
+            assert_eq!(reopened.get_download(completed_id).unwrap().status, "completed");
+
+            // Removing history never touches the file on disk.
+            assert!(reopened.delete_download(missing_id));
+            assert!(kept.exists());
+            // Clear finished history keeps active work and leaves files intact.
+            let active_id = reopened
+                .insert_download("https://example.com/c.bin", "c.bin", "C:\\Downloads\\c.bin", "", 0, 1_700_000_020)
+                .unwrap();
+            let removed = reopened.clear_finished_downloads();
+            assert!(removed >= 1);
+            let after_clear = reopened.list_downloads();
+            assert_eq!(after_clear.len(), 1);
+            assert_eq!(after_clear[0].id, active_id);
+            assert!(kept.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_old_database_without_losing_existing_data() {
+        let (dir, db_path) = temp_db("migration");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE history(id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', visited_at INTEGER NOT NULL);
+                 CREATE TABLE bookmarks(id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, title TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 CREATE TABLE site_settings(host TEXT PRIMARY KEY, shields INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE kv_store(key TEXT PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO history(url,title,visited_at) VALUES('https://example.com','Example',1700000000);
+                 INSERT INTO bookmarks(url,title,created_at) VALUES('https://example.com','Example',1700000000);
+                 INSERT INTO kv_store(key,val) VALUES('settings','{\"profile_name\":\"Legacy\"}');",
+            )
+            .unwrap();
+        }
+        {
+            let store = Storage::open(&db_path).unwrap();
+            assert_eq!(store.list_history(10).len(), 1);
+            assert_eq!(store.list_bookmarks().len(), 1);
+            assert_eq!(store.load_settings().profile_name, "Legacy");
+            assert!(store.list_downloads().is_empty());
+            let id = store
+                .insert_download("https://example.com/x", "x", "C:\\Downloads\\x", "", 1, 1700000001)
+                .unwrap();
+            assert_eq!(id, 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

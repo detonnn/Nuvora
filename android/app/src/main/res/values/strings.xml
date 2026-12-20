@@ -2,4 +2,15 @@
 <resources>
     <string name="app_name">Nuvora</string>
     <string name="app_tagline">Explore Beyond.</string>
+    <string name="pulse_channel_news">Nuvora News</string>
+    <string name="pulse_channel_news_desc">Nuvora project news and stories</string>
+    <string name="pulse_channel_updates">Nuvora Updates</string>
+    <string name="pulse_channel_updates_desc">New browser releases, features and improvements</string>
+    <string name="pulse_channel_tips">Nuvora Tips</string>
+    <string name="pulse_channel_tips_desc">Useful browsing tips for Nuvora</string>
+    <string name="pulse_channel_announcements">Nuvora Announcements</string>
+    <string name="pulse_channel_announcements_desc">Developer announcements and important notices</string>
+    <string name="pulse_summary_title">Nuvora Pulse</string>
+    <string name="pulse_test_title">Nuvora Pulse test notification</string>
+    <string name="pulse_test_body">If you can see this, Nuvora Pulse notifications are working on this device.</string>
 </resources>

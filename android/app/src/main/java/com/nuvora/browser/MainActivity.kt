@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -44,7 +45,11 @@ import com.nuvora.browser.core.UrlPolicy
 import com.nuvora.browser.downloads.DownloadController
 import com.nuvora.browser.engine.BrowserEngineController
 import com.nuvora.browser.model.BrowserStateSnapshot
+import com.nuvora.browser.pulse.PulseController
+import com.nuvora.browser.pulse.PulseIntents
+import com.nuvora.browser.pulse.PulsePolicy
 import com.nuvora.browser.storage.NuvoraDatabase
+import android.Manifest
 import java.io.ByteArrayInputStream
 import java.security.SecureRandom
 
@@ -60,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var suggestionEngine: SuggestionEngine
     private lateinit var downloadController: DownloadController
     private lateinit var browserEngine: BrowserEngineController
+    private lateinit var pulseController: PulseController
     private var filterListUpdater: FilterListUpdater? = null
 
     private val sessionToken: String by lazy { generateSessionToken() }
@@ -68,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private var isImeVisible: Boolean = false
     private var pendingStateJson: String? = null
     private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private val uiRecoveryGuard = TrustedUiRecoveryGuard()
 
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -79,6 +86,14 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { _ ->
         // System default browser selection completed or dismissed by user
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (::pulseController.isInitialized) {
+            pulseController.onPermissionResult(granted)
+        }
     }
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -139,11 +154,27 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        pulseController = PulseController(
+            activity = this,
+            uiWebViewProvider = { uiWebView },
+            requestNotificationPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onToast = ::showToast,
+        )
+        pulseController.onCreate()
+
         setupTrustedUiWebView()
         setupBackNavigation()
 
         val initialIntentUrl = extractNavigableUrlFromIntent(intent)
+        val initialPulseTarget = extractPulseTargetFromIntent(intent)
         browserEngine.initializeTabs(savedInstanceState, initialIntentUrl)
+        if (savedInstanceState == null && !initialPulseTarget.isNullOrBlank()) {
+            browserEngine.createTab(initialPulseTarget, isPrivate = false, select = true)
+        }
         updateUiViewportLayout()
 
         filterListUpdater = FilterListUpdater(this) { updatedEngine ->
@@ -156,6 +187,13 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val pulseTarget = extractPulseTargetFromIntent(intent)
+        if (!pulseTarget.isNullOrBlank()) {
+            browserEngine.createTab(pulseTarget, isPrivate = false, select = true)
+            isUiOverlayExpanded = false
+            updateUiViewportLayout()
+            return
+        }
         val incomingUrl = extractNavigableUrlFromIntent(intent)
         if (!incomingUrl.isNullOrBlank()) {
             browserEngine.createTab(incomingUrl, isPrivate = false, select = true)
@@ -168,6 +206,9 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         uiWebView?.onResume()
         browserEngine.onResume()
+        if (::pulseController.isInitialized) {
+            pulseController.onResume()
+        }
     }
 
     override fun onPause() {
@@ -362,6 +403,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
     private fun setupTrustedUiWebView() {
         val wv = uiWebView ?: return
+        uiReady = false
 
         val assetLoader = WebViewAssetLoader.Builder()
             .setDomain("appassets.nuvora.internal")
@@ -391,6 +433,7 @@ class MainActivity : AppCompatActivity() {
             database = database,
             suggestionEngine = suggestionEngine,
             downloadController = downloadController,
+            pulseController = pulseController,
             onOverlayExpandedChanged = ::handleOverlayExpandedChange,
             onRequestDefaultBrowserRole = ::requestDefaultBrowserRole,
             onShareUrl = ::sharePageUrl
@@ -416,7 +459,7 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest,
             ): WebResourceResponse? {
                 val reqUri = request.url ?: return null
-                if (reqUri.host == "appassets.nuvora.internal") {
+                if (UrlPolicy.isTrustedUiUrl(reqUri.toString())) {
                     val cleanPath = reqUri.path?.trimStart('/').orEmpty()
                     val mappedUri = if (cleanPath.startsWith("ui/")) {
                         reqUri
@@ -454,7 +497,7 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest,
             ): Boolean {
                 val url = request.url?.toString().orEmpty()
-                if (url.startsWith(UrlPolicy.TRUSTED_UI_ORIGIN)) {
+                if (UrlPolicy.isTrustedUiUrl(url)) {
                     return false
                 }
                 if (url.isNotBlank()) {
@@ -466,16 +509,19 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-                if (url?.startsWith(UrlPolicy.TRUSTED_UI_ORIGIN) == true) {
+                if (UrlPolicy.isTrustedUiUrl(url)) {
                     view.evaluateJavascript(tokenBootstrapJs, null)
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
-                if (url?.startsWith(UrlPolicy.TRUSTED_UI_ORIGIN) == true) {
+                if (UrlPolicy.isTrustedUiUrl(url)) {
                     uiReady = true
                     pendingStateJson?.let { json ->
                         pushStateToReact(json)
+                    }
+                    if (::pulseController.isInitialized) {
+                        pulseController.pushStateToUi()
                     }
                 }
             }
@@ -484,8 +530,14 @@ class MainActivity : AppCompatActivity() {
                 view: WebView,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
+                if (view !== uiWebView) return true
                 uiReady = false
-                view.loadUrl("${UrlPolicy.TRUSTED_UI_ORIGIN}/index.html?platform=android&surface=mobile")
+                if (!uiRecoveryGuard.allow(SystemClock.uptimeMillis())) {
+                    disposeTrustedUiWebView(view)
+                    showToast("Nuvora UI stopped responding. Please reopen the app.")
+                    return true
+                }
+                recreateTrustedUiWebView(view)
                 return true
             }
         }
@@ -515,6 +567,53 @@ class MainActivity : AppCompatActivity() {
         }
 
         wv.loadUrl("${UrlPolicy.TRUSTED_UI_ORIGIN}/index.html?platform=android&surface=mobile")
+    }
+
+    private fun disposeTrustedUiWebView(deadView: WebView) {
+        if (rootLayout.indexOfChild(deadView) >= 0) {
+            rootLayout.removeView(deadView)
+        }
+        runCatching { deadView.stopLoading() }
+        runCatching { deadView.removeJavascriptInterface(BRIDGE_NAME) }
+        runCatching { deadView.destroy() }
+        if (uiWebView === deadView) {
+            uiWebView = null
+        }
+    }
+
+    private fun recreateTrustedUiWebView(deadView: WebView) {
+        if (deadView !== uiWebView) return
+        val oldIndex = rootLayout.indexOfChild(deadView)
+        val oldParams = deadView.layoutParams
+        val newParams = if (oldParams is FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams(oldParams)
+        } else {
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.BOTTOM
+            )
+        }
+        val oldVisibility = deadView.visibility
+        val hadFocus = deadView.hasFocus()
+        disposeTrustedUiWebView(deadView)
+
+        val newWv = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            layoutParams = newParams
+            visibility = oldVisibility
+        }
+        uiWebView = newWv
+        if (oldIndex >= 0) {
+            rootLayout.addView(newWv, oldIndex, newParams)
+        } else {
+            rootLayout.addView(newWv, newParams)
+        }
+        setupTrustedUiWebView()
+        updateUiViewportLayout()
+        if (hadFocus) newWv.requestFocus()
     }
 
     private fun onBrowserStateUpdated(snapshot: BrowserStateSnapshot) {
@@ -616,6 +715,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun extractPulseTargetFromIntent(incoming: Intent?): String? {
+        val target = incoming?.getStringExtra(PulseIntents.EXTRA_TARGET_URL)?.trim() ?: return null
+        incoming.removeExtra(PulseIntents.EXTRA_TARGET_URL)
+        return when {
+            target == UrlPolicy.SETTINGS_URL -> target
+            PulsePolicy.isSafeHttpsUrl(target) -> target
+            else -> null
+        }
+    }
+
     private fun extractNavigableUrlFromIntent(incoming: Intent?): String? {
         if (incoming == null) return null
         return when (incoming.action) {
@@ -661,5 +770,23 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val BRIDGE_NAME = "NuvoraAndroid"
         private const val MOBILE_BOTTOM_BAR_DP = 56
+    }
+}
+
+internal class TrustedUiRecoveryGuard(
+    private val maxAttempts: Int = 3,
+    private val windowMs: Long = 30_000L,
+) {
+    private var windowStartMs: Long = 0L
+    private var attempts: Int = 0
+
+    fun allow(nowMs: Long): Boolean {
+        if (attempts == 0 || nowMs - windowStartMs > windowMs || nowMs < windowStartMs) {
+            windowStartMs = nowMs
+            attempts = 0
+        }
+        if (attempts >= maxAttempts) return false
+        attempts += 1
+        return true
     }
 }

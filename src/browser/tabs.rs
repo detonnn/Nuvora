@@ -6,6 +6,7 @@ pub struct Tab {
     pub title: String,
     pub url: String,
     pub private: bool,
+    pub trusted: bool,
     pub loading: bool,
     pub revealed: bool,
     pub can_go_back: bool,

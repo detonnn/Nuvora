@@ -6,6 +6,8 @@ import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 /**
  * Portable Nuvora URL policy, Omnibox parser, tracking parameter sanitizer,
@@ -23,6 +25,43 @@ object UrlPolicy {
     const val HOME_URL = NEWTAB_URL
 
     const val TRUSTED_UI_ORIGIN = "https://appassets.nuvora.internal"
+    const val TRUSTED_UI_HOST = "appassets.nuvora.internal"
+
+    /**
+     * Strict exact-origin validation for the local trusted UI WebView.
+     * Accepts only HTTPS on the exact asset host (default port 443 / omitted),
+     * with no userinfo and a well-formed hierarchical URI.
+     */
+    fun isTrustedUiUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrEmpty() || rawUrl != rawUrl.trim() || rawUrl.contains('\\')) return false
+        val uri = try {
+            URI(rawUrl)
+        } catch (_: Exception) {
+            return false
+        }
+        if (!uri.isAbsolute || uri.isOpaque) return false
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        if (uri.rawUserInfo != null) return false
+        val authority = uri.rawAuthority ?: return false
+        if (authority.contains('@')) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host != TRUSTED_UI_HOST) return false
+        val port = uri.port
+        if (port != -1 && port != 443) return false
+        val expectedAuthority = if (port == 443) "$TRUSTED_UI_HOST:443" else TRUSTED_UI_HOST
+        if (!authority.equals(expectedAuthority, ignoreCase = true)) return false
+        val path = uri.rawPath
+        if (!path.isNullOrEmpty() && !path.startsWith('/')) return false
+        return true
+    }
+
+    fun constantTimeEquals(a: String?, b: String?): Boolean {
+        if (a == null || b == null) return false
+        return MessageDigest.isEqual(
+            a.toByteArray(StandardCharsets.UTF_8),
+            b.toByteArray(StandardCharsets.UTF_8)
+        )
+    }
 
     private val TRACKING_PARAMS = setOf(
         "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid",

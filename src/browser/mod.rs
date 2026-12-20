@@ -9,8 +9,9 @@ mod tabs;
 
 use crate::{
     adblock::{shield_script, AdBlocker},
+    downloads,
     privacy,
-    storage::{AppSettings, Storage},
+    storage::{AppSettings, DownloadRecord, Storage},
 };
 use ipc::{parse_ipc_message, UiCommand};
 use omnibox::{BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, HOME, SETTINGS_URL};
@@ -18,6 +19,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -54,7 +57,8 @@ pub enum UserEvent {
     EscapeKey,
     LiveSuggestionsReady(String),
     Navigate(u32, String),
-    OpenPopupTab { opener_id: u32, url: String, private: bool },
+    OpenPopupTab { opener_id: u32, url: String, private: bool, trusted: bool },
+    OpenExternalTab { replace_id: u32, url: String, private: bool },
     CosmeticDomScan { id: u32, url: String, classes: Vec<String>, ids: Vec<String> },
     TrackerBlocked,
     DownloadStarted {
@@ -73,41 +77,437 @@ pub enum UserEvent {
         path: String,
         error: String,
     },
+    DownloadsChanged,
+    RetryDownload { id: i64 },
+    PruneRetryContexts,
     SettingsChanged,
     Exit,
 }
 
 #[derive(Clone)]
-struct DownloadEntry {
-    id: u64,
-    url: String,
-    file_name: String,
-    mime_type: String,
-    status: &'static str,
-    bytes_downloaded: i64,
-    bytes_total: i64,
-    error: String,
-    path: String,
-    created_at: u64,
-    last_emit: Instant,
+struct EventSink(Arc<dyn Fn(UserEvent) + Send + Sync>);
+
+impl EventSink {
+    fn from_proxy(proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self(Arc::new(move |event| {
+            let _ = proxy.send_event(event);
+        }))
+    }
+
+    fn send_event(&self, event: UserEvent) -> Result<(), ()> {
+        (self.0)(event);
+        Ok(())
+    }
 }
 
-impl DownloadEntry {
-    fn to_json(&self) -> serde_json::Value {
-        json!({
-            "id": self.id,
-            "system_download_id": self.id,
-            "url": self.url,
-            "file_name": self.file_name,
-            "mime_type": self.mime_type,
-            "status": self.status,
-            "bytes_downloaded": self.bytes_downloaded.max(0),
-            "bytes_total": self.bytes_total.max(0),
-            "error": if self.error.is_empty() { serde_json::Value::Null } else { json!(self.error) },
-            "created_at": self.created_at,
-            "path": self.path,
-        })
+const INTERNAL_UI_ORIGIN: &str = "http://brows.internal";
+const INTERNAL_UI_HOST: &str = "brows.internal";
+const API_TOKEN_HEADER: &str = "x-nuvora-api-token";
+const TRUSTED_INTERNAL_PATHS: &[&str] = &[
+    "/",
+    "/newtab",
+    "/settings",
+    "/history",
+    "/bookmarks",
+    "/downloads",
+    "/chrome",
+    "/vtabs",
+    "/menu",
+    "/omnibox",
+];
+
+fn parse_origin(raw: &str, strict_header: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (strict_header && trimmed != raw) {
+        return None;
     }
+    let u = url::Url::parse(trimmed).ok()?;
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    if strict_header && (u.query().is_some() || u.fragment().is_some() || u.path() != "/") {
+        return None;
+    }
+    Some(u.origin().ascii_serialization())
+}
+
+fn dev_origin_from_env() -> Option<String> {
+    std::env::var("NUVORA_DEV_URL")
+        .ok()
+        .and_then(|raw| parse_origin(&raw, true))
+}
+
+fn is_trusted_internal_path(path: &str) -> bool {
+    TRUSTED_INTERNAL_PATHS.contains(&path)
+}
+
+fn is_trusted_internal_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    u.scheme() == "http"
+        && u.host_str() == Some(INTERNAL_UI_HOST)
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.port().is_none()
+        && is_trusted_internal_path(u.path())
+}
+
+fn is_privileged_protocol_url(raw: &str) -> bool {
+    if omnibox::is_internal(raw) {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(u.scheme(), "brows" | "nuvora" | "chrome")
+        || (matches!(u.scheme(), "http" | "https")
+            && u.host_str()
+                .map(|h| h == INTERNAL_UI_HOST || h.starts_with("brows."))
+                .unwrap_or(false))
+}
+
+fn parse_safe_http_url(raw: &str) -> Option<url::Url> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let u = url::Url::parse(raw).ok()?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return None;
+    }
+    // Reject explicit empty userinfo (e.g. https://@host) as malformed.
+    let scheme_end = raw.find("://")? + 3;
+    let rest = raw.get(scheme_end..)?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if rest[..authority_end].contains('@') {
+        return None;
+    }
+    Some(u)
+}
+
+fn same_retry_target(a: &str, b: &str) -> bool {
+    match (parse_safe_http_url(a), parse_safe_http_url(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct RetryRegistry {
+    reservations: Vec<(String, Instant)>,
+    contexts: Vec<String>,
+}
+
+static RETRY_REGISTRY: Mutex<RetryRegistry> = Mutex::new(RetryRegistry {
+    reservations: Vec::new(),
+    contexts: Vec::new(),
+});
+
+const RETRY_RESERVATION_TTL: Duration = Duration::from_secs(35);
+
+/// Atomically reserves a retry slot for `url`. Returns false when a retry for the same
+/// target is already reserved or has a live retry context (including redirected downloads,
+/// whose history row URL differs from the original but whose context keeps the original).
+fn reserve_retry(url: &str) -> bool {
+    let Ok(mut r) = RETRY_REGISTRY.lock() else { return false };
+    r.reservations.retain(|(_, t)| t.elapsed() < RETRY_RESERVATION_TTL);
+    if r.reservations.iter().any(|(u, _)| same_retry_target(u, url))
+        || r.contexts.iter().any(|u| same_retry_target(u, url))
+    {
+        return false;
+    }
+    r.reservations.push((url.to_string(), Instant::now()));
+    true
+}
+
+fn release_retry_reservation(url: &str) {
+    if let Ok(mut r) = RETRY_REGISTRY.lock() {
+        r.reservations.retain(|(u, _)| !same_retry_target(u, url));
+    }
+}
+
+fn set_retry_contexts(urls: Vec<String>) {
+    if let Ok(mut r) = RETRY_REGISTRY.lock() {
+        r.contexts = urls;
+    }
+}
+
+fn retry_attempt_matches(context_url: &str, previous_url: Option<&str>, incoming_url: &str) -> bool {
+    same_retry_target(context_url, incoming_url)
+        || previous_url.map_or(false, |u| same_retry_target(u, incoming_url))
+}
+
+fn is_allowed_content_navigation(raw: &str) -> bool {
+    parse_safe_http_url(raw).is_some() && !is_privileged_protocol_url(raw)
+}
+
+fn is_allowed_ui_surface_navigation(raw: &str, auth: &ApiAuth) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    let origin = u.origin().ascii_serialization();
+    if !auth.is_trusted_origin(&origin) {
+        return false;
+    }
+    if origin == INTERNAL_UI_ORIGIN {
+        is_trusted_internal_path(u.path())
+    } else {
+        matches!(u.scheme(), "http" | "https")
+    }
+}
+
+fn random_hex(byte_len: usize) -> Result<String, getrandom::Error> {
+    let mut bytes = vec![0u8; byte_len];
+    getrandom::getrandom(&mut bytes)?;
+    let mut out = String::with_capacity(byte_len * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn generate_secret(prefix: &str) -> Result<String, getrandom::Error> {
+    random_hex(32).map(|hex| format!("{prefix}{hex}"))
+}
+
+fn generate_api_token() -> Result<String, getrandom::Error> {
+    generate_secret("nv_api_")
+}
+
+fn generate_ipc_secret() -> Result<String, getrandom::Error> {
+    generate_secret("nv_")
+}
+
+fn build_ui_token_script(token: &str, auth: &ApiAuth) -> String {
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let origins_json =
+        serde_json::to_string(&auth.trusted_origins).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "(function(){{var allowed={origins_json};if(window.top!==window)return;if(allowed.indexOf(window.location.origin)===-1)return;window.__NUVORA_API_TOKEN={token_json};}})();"
+    )
+}
+
+fn internal_html_csp(nonce: Option<&str>) -> String {
+    let script_src = match nonce {
+        Some(nonce) => format!("'self' 'nonce-{nonce}'"),
+        None => "'self'".to_string(),
+    };
+    format!(
+        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src 'self'; font-src 'self' data:; media-src 'self' blob: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; frame-src 'none'; form-action 'self'"
+    )
+}
+
+struct ApiAuth {
+    token: String,
+    trusted_origins: Vec<String>,
+}
+
+impl ApiAuth {
+    fn new(token: &str, dev_origin: Option<String>) -> Self {
+        let mut trusted_origins = vec![INTERNAL_UI_ORIGIN.to_string()];
+        if let Some(origin) = dev_origin {
+            if !trusted_origins.contains(&origin) {
+                trusted_origins.push(origin);
+            }
+        }
+        Self {
+            token: token.to_string(),
+            trusted_origins,
+        }
+    }
+
+    fn token_matches(&self, req: &wry::http::Request<Vec<u8>>) -> bool {
+        let mut values = req.headers().get_all(API_TOKEN_HEADER).iter();
+        let Some(value) = values.next() else {
+            return false;
+        };
+        if values.next().is_some() {
+            return false;
+        }
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        constant_time_eq(raw.as_bytes(), self.token.as_bytes())
+    }
+
+    fn origin_from_request(&self, req: &wry::http::Request<Vec<u8>>) -> Result<Option<String>, ()> {
+        let mut values = req.headers().get_all("origin").iter();
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() {
+            return Err(());
+        }
+        let raw = value.to_str().map_err(|_| ())?;
+        let origin = parse_origin(raw, true).ok_or(())?;
+        Ok(Some(origin))
+    }
+
+    fn is_trusted_origin(&self, origin: &str) -> bool {
+        self.trusted_origins.iter().any(|allowed| allowed == origin)
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+type ProtocolResponse = wry::http::Response<Cow<'static, [u8]>>;
+
+fn api_error_response(status: wry::http::StatusCode, error: &str) -> ProtocolResponse {
+    wry::http::Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Cow::Owned(
+            json!({"ok": false, "error": error}).to_string().into_bytes(),
+        ))
+        .unwrap()
+}
+
+fn api_preflight_response(origin: &str) -> ProtocolResponse {
+    wry::http::Response::builder()
+        .status(204)
+        .header("Access-Control-Allow-Origin", origin)
+        .header("Access-Control-Allow-Methods", "GET, POST")
+        .header("Access-Control-Allow-Headers", "Content-Type, X-Nuvora-Api-Token")
+        .header("Access-Control-Max-Age", "600")
+        .header("Vary", "Origin")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Cow::Borrowed(&[][..]))
+        .unwrap()
+}
+
+fn index_html_with_token(token: &str, nonce: &str) -> Cow<'static, [u8]> {
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+        "<script nonce=\"{nonce}\">window.__NUVORA_API_TOKEN={token_json};</script>"
+    );
+    let html = include_str!("../../frontend/dist/index.html");
+    let body = match html.find("<head>") {
+        Some(idx) => {
+            let split = idx + "<head>".len();
+            format!("{}{}{}", &html[..split], script, &html[split..])
+        }
+        None => format!("{script}{html}"),
+    };
+    Cow::Owned(body.into_bytes())
+}
+
+fn index_html_without_token() -> Cow<'static, [u8]> {
+    Cow::Borrowed(include_str!("../../frontend/dist/index.html").as_bytes())
+}
+
+fn internal_html_response(body: Cow<'static, [u8]>, csp: String) -> ProtocolResponse {
+    wry::http::Response::builder()
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("Pragma", "no-cache")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("X-Frame-Options", "SAMEORIGIN")
+        .header("Referrer-Policy", "no-referrer")
+        .header("Content-Security-Policy", csp)
+        .body(body)
+        .unwrap()
+}
+
+fn not_found_response() -> ProtocolResponse {
+    wry::http::Response::builder()
+        .status(wry::http::StatusCode::NOT_FOUND)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Cow::Borrowed(b"Not found".as_slice()))
+        .unwrap()
+}
+
+fn static_asset_response(path: &str) -> Option<ProtocolResponse> {
+    let (mime, body): (&str, &'static [u8]) = match path {
+        "/assets/app.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("../../frontend/dist/assets/app.js"),
+        ),
+        "/assets/app.css" => (
+            "text/css; charset=utf-8",
+            include_bytes!("../../frontend/dist/assets/app.css"),
+        ),
+        "/logo.png" => ("image/png", include_bytes!("../../ui/logo.png")),
+        "/wallpapers/dunes.jpg" => (
+            "image/jpeg",
+            include_bytes!("../../ui/wallpapers/dunes.jpg"),
+        ),
+        "/wallpapers/alps.jpg" => (
+            "image/jpeg",
+            include_bytes!("../../ui/wallpapers/alps.jpg"),
+        ),
+        "/wallpapers/ocean.jpg" => (
+            "image/jpeg",
+            include_bytes!("../../ui/wallpapers/ocean.jpg"),
+        ),
+        "/wallpapers/city.jpg" => (
+            "image/jpeg",
+            include_bytes!("../../ui/wallpapers/city.jpg"),
+        ),
+        _ => return None,
+    };
+    Some(
+        wry::http::Response::builder()
+            .header("Content-Type", mime)
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Cow::Borrowed(body))
+            .unwrap(),
+    )
+}
+
+fn download_to_json(d: &DownloadRecord) -> serde_json::Value {
+    let path = Path::new(&d.path);
+    let active = matches!(d.status.as_str(), "running" | "pending");
+    let file_exists = !active && !d.path.trim().is_empty() && path.is_file();
+    let can_show_in_folder = !d.path.trim().is_empty()
+        && (path.exists()
+            || path
+                .parent()
+                .map(|p| !p.as_os_str().is_empty() && p.exists())
+                .unwrap_or(false));
+    let retryable = matches!(d.status.as_str(), "failed" | "cancelled" | "interrupted")
+        && parse_safe_http_url(&d.url).is_some();
+    json!({
+        "id": d.id,
+        "system_download_id": d.id,
+        "url": d.url,
+        "file_name": d.file_name,
+        "mime_type": d.mime_type,
+        "status": d.status,
+        "bytes_downloaded": d.bytes_downloaded.max(0),
+        "bytes_total": d.bytes_total.max(0),
+        "error": if d.error.is_empty() { serde_json::Value::Null } else { json!(d.error) },
+        "created_at": d.created_at,
+        "completed_at": d.completed_at,
+        "path": d.path,
+        "checksum": d.checksum,
+        "file_exists": file_exists,
+        "can_open": file_exists,
+        "can_show_in_folder": can_show_in_folder,
+        "can_retry": retryable,
+        "requires_confirmation": file_exists && downloads::is_executable_file(path),
+    })
 }
 
 struct SmokeState {
@@ -115,6 +515,13 @@ struct SmokeState {
     ui_ready: bool,
     tab_loaded: bool,
     completed: bool,
+}
+
+struct RetryContext {
+    url: String,
+    download_id: Option<u64>,
+    created_at: Instant,
+    _webview: WebView,
 }
 
 struct Browser {
@@ -134,6 +541,7 @@ struct Browser {
     omni_selected: i32,
     suggest_cache: Arc<SuggestCache>,
     ipc_secret: String,
+    api_auth: Arc<ApiAuth>,
     last_layout: Cell<(u32, u32, u32, u32)>,
     proxy: EventLoopProxy<UserEvent>,
     tabs: Vec<Tab>,
@@ -146,7 +554,9 @@ struct Browser {
     adblock_enabled: Arc<AtomicBool>,
     unsaved_blocks: u64,
     storage: Arc<Mutex<Storage>>,
-    downloads: Arc<Mutex<Vec<DownloadEntry>>>,
+    active_downloads: HashMap<u64, i64>,
+    retry_contexts: Vec<RetryContext>,
+    download_ui_at: Instant,
     settings: AppSettings,
     f11_fullscreen: bool,
     html_fullscreen_tab: Option<u32>,
@@ -214,39 +624,150 @@ struct DomScanMsg {
     i: Vec<String>,
 }
 
-fn build_protocol_response(
+fn parse_download_id(body: &[u8]) -> Option<i64> {
+    parse_download_request(body).map(|(id, _)| id)
+}
+
+fn parse_download_request(body: &[u8]) -> Option<(i64, bool)> {
+    #[derive(Deserialize)]
+    struct IdIn {
+        id: i64,
+        #[serde(default)]
+        confirm: bool,
+    }
+    if let Ok(v) = serde_json::from_slice::<IdIn>(body) {
+        return (v.id > 0).then_some((v.id, v.confirm));
+    }
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .map(|id| (id, false))
+}
+
+fn download_location_json(storage: &Arc<Mutex<Storage>>) -> serde_json::Value {
+    let configured = storage
+        .lock()
+        .map(|g| g.load_settings().download_dir)
+        .unwrap_or_default();
+    let default_path = downloads::default_downloads_dir().to_string_lossy().into_owned();
+    let using_default = configured.trim().is_empty();
+    let path = if using_default {
+        default_path.clone()
+    } else {
+        configured
+    };
+    json!({
+        "path": path,
+        "default_path": default_path,
+        "using_default": using_default,
+    })
+}
+
+fn privacy_clean_url(storage: &Arc<Mutex<Storage>>, raw_url: &str) -> String {
+    let (do_strip, do_https) = storage
+        .lock()
+        .map(|g| {
+            let s = g.load_settings();
+            (s.strip_tracking, s.https_upgrade)
+        })
+        .unwrap_or((true, true));
+    let mut clean = raw_url.to_string();
+    if do_strip {
+        clean = privacy::sanitize(&clean);
+    }
+    if do_https {
+        clean = privacy::upgrade_https(&clean);
+    }
+    if clean != raw_url {
+        if let Ok(g) = storage.lock() {
+            let mut s = g.load_settings();
+            s.trackers_blocked += 1;
+            let _ = g.save_settings(&s);
+        }
+    }
+    clean
+}
+
+fn build_trusted_ui_protocol_response(
     req: wry::http::Request<Vec<u8>>,
     storage: &Arc<Mutex<Storage>>,
     suggest_cache: &Arc<SuggestCache>,
-    downloads: &Arc<Mutex<Vec<DownloadEntry>>>,
-    proxy: &EventLoopProxy<UserEvent>,
-) -> wry::http::Response<Cow<'static, [u8]>> {
+    proxy: &EventSink,
+    auth: &ApiAuth,
+) -> ProtocolResponse {
     let path = req.uri().path();
     let method = req.method().as_str();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let mut cors_origin = None;
+
+    if is_api {
+        let request_origin = auth.origin_from_request(&req);
+        if method == "OPTIONS" {
+            return match request_origin {
+                Ok(Some(origin)) if auth.is_trusted_origin(&origin) => {
+                    api_preflight_response(&origin)
+                }
+                _ => api_error_response(
+                    wry::http::StatusCode::FORBIDDEN,
+                    "Untrusted or missing origin.",
+                ),
+            };
+        }
+        if !auth.token_matches(&req) {
+            return api_error_response(
+                wry::http::StatusCode::UNAUTHORIZED,
+                "Missing or invalid API token.",
+            );
+        }
+        let state_changing = method != "GET" && method != "HEAD";
+        match request_origin {
+            Ok(Some(origin)) if auth.is_trusted_origin(&origin) => cors_origin = Some(origin),
+            Ok(Some(_)) => {
+                return api_error_response(
+                    wry::http::StatusCode::FORBIDDEN,
+                    "Untrusted request origin.",
+                );
+            }
+            Err(()) => {
+                return api_error_response(
+                    wry::http::StatusCode::FORBIDDEN,
+                    "Malformed request origin.",
+                );
+            }
+            Ok(None) if state_changing => {
+                return api_error_response(
+                    wry::http::StatusCode::FORBIDDEN,
+                    "Missing request origin.",
+                );
+            }
+            Ok(None) => {}
+        }
+    }
+
+    if !is_api {
+        if let Some(resp) = static_asset_response(path) {
+            return resp;
+        }
+    }
 
     let resp = |mime: &str, body: Cow<'static, [u8]>| {
-        wry::http::Response::builder()
+        let mut builder = wry::http::Response::builder()
             .header("Content-Type", mime)
-            .header("Access-Control-Allow-Origin", "*")
-            .body(body)
-            .unwrap()
+            .header("X-Content-Type-Options", "nosniff");
+        if is_api {
+            builder = builder.header("Cache-Control", "no-store");
+        }
+        if let Some(origin) = cors_origin.as_deref() {
+            builder = builder
+                .header("Access-Control-Allow-Origin", origin)
+                .header("Vary", "Origin");
+        }
+        builder.body(body).unwrap()
     };
     let json_resp = |val: serde_json::Value| resp("application/json", Cow::Owned(val.to_string().into_bytes()));
 
     match (method, path) {
-        (_, "/assets/app.js") => resp(
-            "application/javascript; charset=utf-8",
-            Cow::Borrowed(include_bytes!("../../frontend/dist/assets/app.js")),
-        ),
-        (_, "/assets/app.css") => resp(
-            "text/css; charset=utf-8",
-            Cow::Borrowed(include_bytes!("../../frontend/dist/assets/app.css")),
-        ),
-        (_, "/logo.png") => resp("image/png", Cow::Borrowed(include_bytes!("../../ui/logo.png"))),
-        (_, "/wallpapers/dunes.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/dunes.jpg"))),
-        (_, "/wallpapers/alps.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/alps.jpg"))),
-        (_, "/wallpapers/ocean.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/ocean.jpg"))),
-        (_, "/wallpapers/city.jpg") => resp("image/jpeg", Cow::Borrowed(include_bytes!("../../ui/wallpapers/city.jpg"))),
         ("GET", "/api/settings") => {
             let s = storage.lock().map(|g| g.load_settings()).unwrap_or_default();
             json_resp(serde_json::to_value(s).unwrap_or_default())
@@ -411,30 +932,253 @@ fn build_protocol_response(
             }
         }
         ("GET", "/api/downloads") => {
-            let list: Vec<_> = downloads
+            let list: Vec<_> = storage
                 .lock()
-                .map(|g| g.iter().rev().map(|d| d.to_json()).collect())
+                .map(|g| {
+                    g.reconcile_download_files();
+                    g.list_downloads().iter().map(download_to_json).collect()
+                })
                 .unwrap_or_default();
-            json_resp(serde_json::to_value(list).unwrap_or_default())
+            json_resp(json!(list))
+        }
+        ("GET", "/api/downloads/location") => json_resp(download_location_json(storage)),
+        ("POST", "/api/downloads/location") => {
+            #[derive(Deserialize)]
+            struct LocationIn {
+                #[serde(default)]
+                path: String,
+            }
+            let Ok(payload) = serde_json::from_slice::<LocationIn>(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid download location request."}));
+            };
+            let trimmed = payload.path.trim();
+            if !trimmed.is_empty() {
+                let dir = Path::new(trimmed);
+                if !dir.is_absolute() {
+                    return json_resp(json!({"ok": false, "error": "Download folder must be an absolute path."}));
+                }
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    return json_resp(json!({"ok": false, "error": format!("Could not create folder: {e}")}));
+                }
+                if !dir.is_dir() {
+                    return json_resp(json!({"ok": false, "error": "Download location is not a folder."}));
+                }
+            }
+            if let Ok(g) = storage.lock() {
+                let mut cfg = g.load_settings();
+                cfg.download_dir = if trimmed.is_empty() { String::new() } else { trimmed.to_string() };
+                let _ = g.save_settings(&cfg);
+            }
+            let _ = proxy.send_event(UserEvent::SettingsChanged);
+            let mut value = download_location_json(storage);
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            json_resp(value)
         }
         ("POST", "/api/downloads/clear") => {
-            if let Ok(mut g) = downloads.lock() {
-                g.retain(|d| d.status == "running" || d.status == "pending");
+            let removed = storage
+                .lock()
+                .map(|g| g.clear_finished_downloads())
+                .unwrap_or(0);
+            let _ = proxy.send_event(UserEvent::DownloadsChanged);
+            json_resp(json!({"ok": true, "removed": removed}))
+        }
+        ("POST", "/api/downloads/remove") => {
+            let Some(id) = parse_download_id(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid download id."}));
+            };
+            let record = storage.lock().ok().and_then(|g| g.get_download(id));
+            let Some(record) = record else {
+                return json_resp(json!({"ok": false, "error": "Download not found."}));
+            };
+            if matches!(record.status.as_str(), "running" | "pending") {
+                return json_resp(json!({"ok": false, "error": "Cannot remove an active download from history."}));
+            }
+            let removed = storage.lock().map(|g| g.delete_download(id)).unwrap_or(false);
+            if removed {
+                let _ = proxy.send_event(UserEvent::DownloadsChanged);
+            }
+            json_resp(json!({"ok": removed, "error": if removed { serde_json::Value::Null } else { json!("Download not found.") }}))
+        }
+        ("POST", "/api/downloads/open-file") => {
+            let Some((id, confirmed)) = parse_download_request(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid download id."}));
+            };
+            let record = storage.lock().ok().and_then(|g| g.get_download(id));
+            let Some(record) = record else {
+                return json_resp(json!({"ok": false, "error": "Download not found."}));
+            };
+            if matches!(record.status.as_str(), "running" | "pending") {
+                return json_resp(json!({"ok": false, "error": "Download is still in progress."}));
+            }
+            let path = Path::new(&record.path);
+            if record.path.trim().is_empty() || !path.is_file() {
+                if let Ok(g) = storage.lock() {
+                    g.mark_download_missing(id);
+                }
+                let _ = proxy.send_event(UserEvent::DownloadsChanged);
+                return json_resp(json!({"ok": false, "error": "File no longer exists at its saved location."}));
+            }
+            if downloads::is_executable_file(path) && !confirmed {
+                return json_resp(json!({"ok": false, "error": "Confirmation required before opening executable files."}));
+            }
+            match downloads::open_file(path) {
+                Ok(()) => json_resp(json!({"ok": true})),
+                Err(error) => json_resp(json!({"ok": false, "error": error})),
+            }
+        }
+        ("POST", "/api/downloads/show-in-folder") => {
+            let Some(id) = parse_download_id(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid download id."}));
+            };
+            let record = storage.lock().ok().and_then(|g| g.get_download(id));
+            let Some(record) = record else {
+                return json_resp(json!({"ok": false, "error": "Download not found."}));
+            };
+            let path = Path::new(&record.path);
+            if record.path.trim().is_empty() {
+                return json_resp(json!({"ok": false, "error": "No saved file path for this download."}));
+            }
+            if !path.exists() {
+                if record.status == "completed" || record.status == "missing" {
+                    if let Ok(g) = storage.lock() {
+                        g.mark_download_missing(id);
+                    }
+                    let _ = proxy.send_event(UserEvent::DownloadsChanged);
+                }
+                if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                    return match downloads::open_folder(parent) {
+                        Ok(()) => json_resp(json!({"ok": true, "error": "File no longer exists; opened containing folder."})),
+                        Err(error) => json_resp(json!({"ok": false, "error": error})),
+                    };
+                }
+                return json_resp(json!({"ok": false, "error": "File and containing folder no longer exist."}));
+            }
+            match downloads::show_in_folder(path) {
+                Ok(()) => json_resp(json!({"ok": true})),
+                Err(error) => json_resp(json!({"ok": false, "error": error})),
+            }
+        }
+        ("POST", "/api/downloads/delete-file") => {
+            let Some((id, confirmed)) = parse_download_request(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid download id."}));
+            };
+            if !confirmed {
+                return json_resp(json!({"ok": false, "error": "Explicit confirmation is required to delete a downloaded file."}));
+            }
+            let record = storage.lock().ok().and_then(|g| g.get_download(id));
+            let Some(record) = record else {
+                return json_resp(json!({"ok": false, "error": "Download not found."}));
+            };
+            if matches!(record.status.as_str(), "running" | "pending") {
+                return json_resp(json!({"ok": false, "error": "Cannot delete a file while its download is in progress."}));
+            }
+            if record.path.trim().is_empty() {
+                return json_resp(json!({"ok": false, "error": "No saved file path for this download."}));
+            }
+            let path = Path::new(&record.path);
+            if !path.exists() {
+                if let Ok(g) = storage.lock() {
+                    g.mark_download_missing(id);
+                }
+                let _ = proxy.send_event(UserEvent::DownloadsChanged);
+                return json_resp(json!({"ok": false, "error": "File no longer exists at its saved location."}));
+            }
+            match downloads::delete_file(path) {
+                Ok(()) => {
+                    if let Ok(g) = storage.lock() {
+                        g.delete_download(id);
+                    }
+                    let _ = proxy.send_event(UserEvent::DownloadsChanged);
+                    json_resp(json!({"ok": true}))
+                }
+                Err(error) => json_resp(json!({"ok": false, "error": error})),
+            }
+        }
+        ("POST", "/api/downloads/retry") => {
+            let Some(id) = parse_download_id(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid download id."}));
+            };
+            let record = storage.lock().ok().and_then(|g| g.get_download(id));
+            let Some(record) = record else {
+                return json_resp(json!({"ok": false, "error": "Download not found."}));
+            };
+            let retryable = matches!(record.status.as_str(), "failed" | "cancelled" | "interrupted")
+                && parse_safe_http_url(&record.url).is_some();
+            if !retryable {
+                return json_resp(json!({"ok": false, "error": "This download cannot be retried safely."}));
+            }
+            let active_same_url = storage
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.list_downloads().iter().any(|d| {
+                        matches!(d.status.as_str(), "running" | "pending")
+                            && same_retry_target(&d.url, &record.url)
+                    })
+                })
+                .unwrap_or(false);
+            if active_same_url {
+                return json_resp(json!({"ok": false, "error": "A download for this URL is already in progress."}));
+            }
+            if !reserve_retry(&record.url) {
+                return json_resp(json!({"ok": false, "error": "A download for this URL is already in progress."}));
+            }
+            if proxy.send_event(UserEvent::RetryDownload { id }).is_err() {
+                release_retry_reservation(&record.url);
+                return json_resp(json!({"ok": false, "error": "Retry could not be started."}));
             }
             json_resp(json!({"ok": true}))
         }
         ("POST", "/api/downloads/open-folder") => {
-            if let Some(home) = std::env::var_os("USERPROFILE") {
-                let dl = std::path::PathBuf::from(home).join("Downloads");
-                let _ = std::process::Command::new("explorer.exe").arg(dl).spawn();
+            let dir = storage
+                .lock()
+                .map(|g| downloads::resolve_downloads_dir(&g.load_settings().download_dir))
+                .unwrap_or_else(|_| downloads::default_downloads_dir());
+            match downloads::open_folder(&dir) {
+                Ok(()) => json_resp(json!({"ok": true})),
+                Err(error) => json_resp(json!({"ok": false, "error": error})),
             }
-            json_resp(json!({"ok": true}))
         }
-        _ => resp(
-            "text/html; charset=utf-8",
-            Cow::Borrowed(include_bytes!("../../frontend/dist/index.html")),
+        _ if is_api => api_error_response(
+            wry::http::StatusCode::NOT_FOUND,
+            "API route not found.",
         ),
+        _ if is_trusted_internal_path(path) => {
+            let Ok(nonce) = random_hex(16) else {
+                return api_error_response(
+                    wry::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to initialize secure UI.",
+                );
+            };
+            internal_html_response(
+                index_html_with_token(&auth.token, &nonce),
+                internal_html_csp(Some(&nonce)),
+            )
+        }
+        _ => not_found_response(),
     }
+}
+
+/// Content-tab protocol boundary: never receives `ApiAuth`, never dispatches API routes,
+/// and never serves token-bearing HTML.
+fn build_content_protocol_response(req: wry::http::Request<Vec<u8>>) -> ProtocolResponse {
+    let path = req.uri().path();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    if is_api {
+        return api_error_response(
+            wry::http::StatusCode::FORBIDDEN,
+            "API is unavailable to content tabs.",
+        );
+    }
+    if let Some(resp) = static_asset_response(path) {
+        return resp;
+    }
+    if is_trusted_internal_path(path) {
+        return internal_html_response(index_html_without_token(), internal_html_csp(None));
+    }
+    not_found_response()
 }
 
 fn resolve_data_dir() -> std::path::PathBuf {
@@ -477,6 +1221,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let raw_storage = Storage::open(&data.join("nuvora.db")).or_else(|_| Storage::in_memory())?;
+    raw_storage.recover_downloads();
     let initial_settings = raw_storage.load_settings();
     let initial_session = raw_storage.load_session();
     let storage = Arc::new(Mutex::new(raw_storage));
@@ -484,10 +1229,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let blocker = AdBlocker::new_with_background_sync(&data);
     let adblock_enabled = Arc::new(AtomicBool::new(initial_settings.adblock_enabled));
     let suggest_cache = SuggestCache::new();
-    let downloads: Arc<Mutex<Vec<DownloadEntry>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let ipc_secret = format!("nv_{nanos:x}_{}", std::process::id());
+    let ipc_secret = generate_ipc_secret().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("OS CSPRNG unavailable for IPC secret: {e}"),
+        )
+    })?;
+    let api_token = generate_api_token().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("OS CSPRNG unavailable for API token: {e}"),
+        )
+    })?;
+    let api_auth = Arc::new(ApiAuth::new(&api_token, dev_origin_from_env()));
+    let ui_token_script = build_ui_token_script(&api_token, &api_auth);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -529,13 +1285,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_chrome = proxy.clone();
     let st_chrome = Arc::clone(&storage);
     let sc_chrome = Arc::clone(&suggest_cache);
-    let dl_chrome = Arc::clone(&downloads);
-    let pr_chrome = proxy.clone();
+    let pr_chrome = EventSink::from_proxy(proxy.clone());
+    let auth_chrome = Arc::clone(&api_auth);
+    let nav_chrome = Arc::clone(&api_auth);
     let chrome = WebViewBuilder::new()
         .with_background_color(DARK_BG)
+        .with_initialization_script(&ui_token_script)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_chrome, &sc_chrome, &dl_chrome, &pr_chrome)
+            build_trusted_ui_protocol_response(req, &st_chrome, &sc_chrome, &pr_chrome, &auth_chrome)
         })
+        .with_navigation_handler(move |url| is_allowed_ui_surface_navigation(&url, &nav_chrome))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_url(&ui_surface_url("chrome"))
         .with_bounds(rect(0.0, 0.0, logical_size(&window).0, TAB_ROW_H + NAV_BAR_H))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -546,13 +1306,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_vtabs = proxy.clone();
     let st_vtabs = Arc::clone(&storage);
     let sc_vtabs = Arc::clone(&suggest_cache);
-    let dl_vtabs = Arc::clone(&downloads);
-    let pr_vtabs = proxy.clone();
+    let pr_vtabs = EventSink::from_proxy(proxy.clone());
+    let auth_vtabs = Arc::clone(&api_auth);
+    let nav_vtabs = Arc::clone(&api_auth);
     let vtabs = WebViewBuilder::new()
         .with_background_color(DARK_BG)
+        .with_initialization_script(&ui_token_script)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_vtabs, &sc_vtabs, &dl_vtabs, &pr_vtabs)
+            build_trusted_ui_protocol_response(req, &st_vtabs, &sc_vtabs, &pr_vtabs, &auth_vtabs)
         })
+        .with_navigation_handler(move |url| is_allowed_ui_surface_navigation(&url, &nav_vtabs))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_url(&ui_surface_url("vtabs"))
         .with_bounds(rect(0.0, NAV_BAR_H, VTABS_W, 700.0))
         .with_visible(initial_settings.vertical_tabs)
@@ -564,13 +1328,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_menu = proxy.clone();
     let st_menu = Arc::clone(&storage);
     let sc_menu = Arc::clone(&suggest_cache);
-    let dl_menu = Arc::clone(&downloads);
-    let pr_menu = proxy.clone();
+    let pr_menu = EventSink::from_proxy(proxy.clone());
+    let auth_menu = Arc::clone(&api_auth);
+    let nav_menu = Arc::clone(&api_auth);
     let menu_wv = WebViewBuilder::new()
         .with_background_color(DARK_BG)
+        .with_initialization_script(&ui_token_script)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_menu, &sc_menu, &dl_menu, &pr_menu)
+            build_trusted_ui_protocol_response(req, &st_menu, &sc_menu, &pr_menu, &auth_menu)
         })
+        .with_navigation_handler(move |url| is_allowed_ui_surface_navigation(&url, &nav_menu))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_url(&ui_surface_url("menu"))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = p_menu.send_event(UserEvent::Ipc(req.body().clone()));
@@ -580,13 +1348,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let p_omni = proxy.clone();
     let st_omni = Arc::clone(&storage);
     let sc_omni = Arc::clone(&suggest_cache);
-    let dl_omni = Arc::clone(&downloads);
-    let pr_omni = proxy.clone();
+    let pr_omni = EventSink::from_proxy(proxy.clone());
+    let auth_omni = Arc::clone(&api_auth);
+    let nav_omni = Arc::clone(&api_auth);
     let omni_wv = WebViewBuilder::new()
         .with_background_color(DARK_BG)
+        .with_initialization_script(&ui_token_script)
         .with_custom_protocol("brows".into(), move |_id, req| {
-            build_protocol_response(req, &st_omni, &sc_omni, &dl_omni, &pr_omni)
+            build_trusted_ui_protocol_response(req, &st_omni, &sc_omni, &pr_omni, &auth_omni)
         })
+        .with_navigation_handler(move |url| is_allowed_ui_surface_navigation(&url, &nav_omni))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_url(&ui_surface_url("omnibox"))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = p_omni.send_event(UserEvent::Ipc(req.body().clone()));
@@ -614,6 +1386,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         omni_selected: 0,
         suggest_cache,
         ipc_secret,
+        api_auth,
         last_layout: Cell::new((0, 0, 0, 0)),
         proxy,
         tabs: Vec::new(),
@@ -626,7 +1399,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         adblock_enabled,
         unsaved_blocks: 0,
         storage,
-        downloads,
+        active_downloads: HashMap::new(),
+        retry_contexts: Vec::new(),
+        download_ui_at: Instant::now(),
         settings: initial_settings,
         f11_fullscreen: false,
         html_fullscreen_tab: None,
@@ -817,6 +1592,7 @@ impl Browser {
             if self.settings.clear_on_exit {
                 g.clear_history();
             }
+            g.recover_downloads();
         }
     }
 
@@ -1077,32 +1853,119 @@ impl Browser {
         }
 
         let target_url = omnibox::resolve_with_engine(&item.value, &self.settings.search_engine);
+        self.navigate_active_to(&target_url);
+    }
+
+    fn new_tab(&mut self, url: &str, private: bool) -> wry::Result<()> {
+        let trusted = is_trusted_internal_url(url);
+        self.build_new_tab(url, private, trusted, None)
+    }
+
+    fn new_content_tab(&mut self, url: &str, private: bool) -> wry::Result<()> {
+        self.build_new_tab(url, private, false, None)
+    }
+
+    fn start_retry_download(&mut self, url: &str) -> wry::Result<WebView> {
+        let webview = WebViewBuilder::new()
+            .with_background_color(DARK_BG)
+            .with_visible(false)
+            .with_bounds(self.content_rect())
+            .with_navigation_handler(|raw| is_allowed_content_navigation(&raw))
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            .build_as_child(&self.window)?;
+        // Dedicated hidden content context: never touches tabs or active navigation.
+        engine::attach_chromium_hooks(
+            0,
+            &webview,
+            Arc::clone(&self.blocker),
+            Arc::clone(&self.adblock_enabled),
+            Arc::clone(&self.storage),
+            self.proxy.clone(),
+        );
+        webview.load_url(url)?;
+        Ok(webview)
+    }
+
+    fn navigate_active_to(&mut self, url: &str) {
+        if is_trusted_internal_url(url) {
+            if self.tabs.get(self.active).map_or(false, |t| t.trusted) {
+                if let Some(t) = self.tabs.get(self.active) {
+                    let _ = t.webview.load_url(url);
+                    let _ = t.webview.focus();
+                }
+            } else {
+                self.open_or_focus_internal(url);
+            }
+            return;
+        }
         if let Some(t) = self.tabs.get(self.active) {
-            let _ = t.webview.load_url(&target_url);
+            let _ = t.webview.load_url(url);
             let _ = t.webview.focus();
         }
     }
 
-    fn new_tab(&mut self, url: &str, private: bool) -> wry::Result<()> {
+    fn replace_trusted_tab_with_content(
+        &mut self,
+        old_id: u32,
+        url: &str,
+        private: bool,
+    ) -> wry::Result<()> {
+        let Some(idx) = self.index(old_id) else {
+            return self.new_content_tab(url, private);
+        };
+        if !self.tabs[idx].trusted {
+            return self.new_content_tab(url, private);
+        }
+        let old_was_active = idx == self.active;
+        let prev_active_id = if old_was_active {
+            None
+        } else {
+            self.tabs.get(self.active).map(|t| t.id)
+        };
+        let old = self.tabs.remove(idx);
+        let _ = old.webview.set_visible(false);
+        if old_was_active {
+            self.active = idx.min(self.tabs.len().saturating_sub(1));
+        } else if let Some(pid) = prev_active_id {
+            if let Some(pi) = self.index(pid) {
+                self.active = pi;
+            }
+        }
+        let result = self.build_new_tab(url, private, false, Some(idx));
+        if !old_was_active {
+            if let Some(pid) = prev_active_id {
+                if let Some(pi) = self.index(pid) {
+                    self.active = pi;
+                    self.show_active();
+                }
+            }
+        }
+        drop(old);
+        result
+    }
+
+    fn build_new_tab(
+        &mut self,
+        url: &str,
+        private: bool,
+        trusted: bool,
+        insert_at: Option<usize>,
+    ) -> wry::Result<()> {
         self.hide_omnibox();
+        let trusted = trusted && is_trusted_internal_url(url);
         let id = self.next_id;
         self.next_id += 1;
-        let (p1, p2, p3, p_proto, p_ipc, p_popup) = (
-            self.proxy.clone(),
+        let (p1, p2, p3, p_ipc, p_popup) = (
             self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
         );
-        let st_proto = Arc::clone(&self.storage);
-        let sc_proto = Arc::clone(&self.suggest_cache);
-        let dl_proto = Arc::clone(&self.downloads);
         let st_nav = Arc::clone(&self.storage);
         let secret_prefix = format!("{}:", self.ipc_secret);
         let init_js =
             shield_script::build_tab_init_script(id, &self.ipc_secret, self.settings.adblock_enabled);
-        let is_internal_target = omnibox::is_internal(url);
 
         // Build hidden while another tab (or retired tab) is visible on screen so WebView2 warms up
         // off-screen and cross-swaps cleanly without any unpainted frame blink.
@@ -1110,10 +1973,22 @@ impl Browser {
 
         let mut builder = WebViewBuilder::new()
             .with_background_color(DARK_BG)
-            .with_visible(show_immediately)
-            .with_custom_protocol("brows".into(), move |_id, req| {
-                build_protocol_response(req, &st_proto, &sc_proto, &dl_proto, &p_proto)
-            })
+            .with_visible(show_immediately);
+        let nav_auth = Arc::clone(&self.api_auth);
+        if trusted {
+            let pr_proto = EventSink::from_proxy(self.proxy.clone());
+            let auth_proto = Arc::clone(&self.api_auth);
+            let st_proto = Arc::clone(&self.storage);
+            let sc_proto = Arc::clone(&self.suggest_cache);
+            builder = builder.with_custom_protocol("brows".into(), move |_id, req| {
+                build_trusted_ui_protocol_response(req, &st_proto, &sc_proto, &pr_proto, &auth_proto)
+            });
+        } else {
+            builder = builder.with_custom_protocol("brows".into(), move |_id, req| {
+                build_content_protocol_response(req)
+            });
+        }
+        let mut builder = builder
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 if let Some(cmd) = req.body().strip_prefix(&secret_prefix) {
@@ -1135,11 +2010,25 @@ impl Browser {
             })
             .with_new_window_req_handler(move |popup_url, _features| {
                 if !popup_url.is_empty() && popup_url != "about:blank" {
-                    let _ = p_popup.send_event(UserEvent::OpenPopupTab {
-                        opener_id: id,
-                        url: popup_url,
-                        private,
-                    });
+                    if trusted && is_trusted_internal_url(&popup_url) {
+                        let _ = p_popup.send_event(UserEvent::OpenPopupTab {
+                            opener_id: id,
+                            url: popup_url,
+                            private,
+                            trusted: true,
+                        });
+                    } else if is_allowed_content_navigation(&popup_url) {
+                        if let Ok(u) = url::Url::parse(&popup_url) {
+                            if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() {
+                                let _ = p_popup.send_event(UserEvent::OpenPopupTab {
+                                    opener_id: id,
+                                    url: popup_url,
+                                    private,
+                                    trusted: false,
+                                });
+                            }
+                        }
+                    }
                 }
                 NewWindowResponse::Deny
             })
@@ -1153,36 +2042,39 @@ impl Browser {
                 let _ = p2.send_event(UserEvent::Loading(id, matches!(ev, PageLoadEvent::Started), url));
             })
             .with_navigation_handler(move |raw_url| {
-                if omnibox::is_internal(&raw_url) {
-                    return true;
-                }
-                let (do_strip, do_https) = st_nav
-                    .lock()
-                    .map(|g| {
-                        let s = g.load_settings();
-                        (s.strip_tracking, s.https_upgrade)
-                    })
-                    .unwrap_or((true, true));
-                let mut clean = raw_url.clone();
-                if do_strip {
-                    clean = privacy::sanitize(&clean);
-                }
-                if do_https {
-                    clean = privacy::upgrade_https(&clean);
-                }
-                if clean != raw_url {
-                    if let Ok(g) = st_nav.lock() {
-                        let mut s = g.load_settings();
-                        s.trackers_blocked += 1;
-                        let _ = g.save_settings(&s);
+                if trusted {
+                    if is_allowed_ui_surface_navigation(&raw_url, &nav_auth) {
+                        return true;
                     }
+                    if let Ok(u) = url::Url::parse(&raw_url) {
+                        if matches!(u.scheme(), "http" | "https")
+                            && u.host_str().is_some()
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                            && !is_privileged_protocol_url(&raw_url)
+                        {
+                            let clean = privacy_clean_url(&st_nav, &raw_url);
+                            let _ = p3.send_event(UserEvent::OpenExternalTab {
+                                replace_id: id,
+                                url: clean,
+                                private,
+                            });
+                        }
+                    }
+                    return false;
+                }
+                if !is_allowed_content_navigation(&raw_url) {
+                    return false;
+                }
+                let clean = privacy_clean_url(&st_nav, &raw_url);
+                if clean != raw_url {
                     let _ = p3.send_event(UserEvent::Navigate(id, clean));
                     return false;
                 }
                 true
             });
 
-        if is_internal_target {
+        if trusted {
             builder = builder.with_url(url);
         }
 
@@ -1194,26 +2086,34 @@ impl Browser {
             &webview,
             Arc::clone(&self.blocker),
             Arc::clone(&self.adblock_enabled),
+            Arc::clone(&self.storage),
             self.proxy.clone(),
         );
 
-        if !is_internal_target {
+        if !trusted {
             let _ = webview.load_url(url);
         }
 
-        self.tabs.push(Tab {
+        let tab = Tab {
             id,
             webview,
             title: String::new(),
             url: url.into(),
             private,
+            trusted,
             loading: true,
             revealed: show_immediately,
             can_go_back: false,
             can_go_forward: false,
             zoom: 100,
-        });
-        self.active = self.tabs.len() - 1;
+        };
+        if let Some(pos) = insert_at.filter(|pos| *pos <= self.tabs.len()) {
+            self.tabs.insert(pos, tab);
+            self.active = pos;
+        } else {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+        }
         self.layout();
         self.sync_ui();
         if omnibox::is_newtab(url) {
@@ -1402,9 +2302,12 @@ impl Browser {
             .unwrap_or((false, Vec::new()));
 
         let downloads: Vec<_> = self
-            .downloads
+            .storage
             .lock()
-            .map(|g| g.iter().rev().map(|d| d.to_json()).collect())
+            .map(|g| {
+                g.reconcile_download_files();
+                g.list_downloads().iter().map(download_to_json).collect()
+            })
             .unwrap_or_default();
 
         let state = json!({
@@ -1446,7 +2349,16 @@ impl Browser {
                     self.sync_ui();
                 }
             }
-            UserEvent::OpenPopupTab { opener_id, url, private } => {
+            UserEvent::OpenPopupTab { opener_id, url, private, trusted } => {
+                let allow_trusted = trusted && is_trusted_internal_url(&url);
+                let allow_content = !allow_trusted
+                    && is_allowed_content_navigation(&url)
+                    && url::Url::parse(&url)
+                        .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                        .unwrap_or(false);
+                if !allow_trusted && !allow_content {
+                    return;
+                }
                 if self.settings.adblock_enabled {
                     let opener_url = self
                         .index(opener_id)
@@ -1460,7 +2372,11 @@ impl Browser {
                         return;
                     }
                 }
-                let _ = self.new_tab(&url, private);
+                if allow_trusted {
+                    let _ = self.new_tab(&url, private);
+                } else {
+                    let _ = self.new_content_tab(&url, private);
+                }
             }
             UserEvent::CosmeticDomScan { id, url, classes, ids } => {
                 if self.settings.adblock_enabled {
@@ -1582,24 +2498,84 @@ impl Browser {
                 bytes_total,
                 path,
             } => {
-                if let Ok(mut g) = self.downloads.lock() {
-                    if !g.iter().any(|d| d.id == id) {
-                        g.push(DownloadEntry {
-                            id,
-                            url,
-                            file_name,
-                            mime_type,
-                            status: "running",
-                            bytes_downloaded: 0,
-                            bytes_total,
-                            error: String::new(),
-                            path,
-                            created_at: SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs(),
-                            last_emit: Instant::now(),
-                        });
+                // WebView2 auto-retries interrupted downloads; treat the next start for a bound
+                // retry context as failure of the prior attempt instead of spawning rows forever.
+                let mut repeated = None;
+                for (idx, c) in self.retry_contexts.iter().enumerate() {
+                    let Some(prev_wv_id) = c.download_id else { continue };
+                    let prev_db_id = self.active_downloads.get(&prev_wv_id).copied();
+                    let prev_url = prev_db_id
+                        .and_then(|db_id| {
+                            self.storage
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get_download(db_id))
+                        })
+                        .map(|d| d.url);
+                    if retry_attempt_matches(&c.url, prev_url.as_deref(), &url) {
+                        repeated = Some((idx, prev_wv_id, prev_db_id));
+                        break;
+                    }
+                }
+                if let Some((idx, prev_wv_id, prev_db_id)) = repeated {
+                    if let Some(db_id) = prev_db_id {
+                        let current = self
+                            .storage
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get_download(db_id));
+                        if let Some(current) = current {
+                            if let Ok(g) = self.storage.lock() {
+                                let _ = g.update_download(
+                                    db_id,
+                                    current.bytes_downloaded,
+                                    current.bytes_total,
+                                    "failed",
+                                    &current.path,
+                                    "Download interrupted",
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    self.active_downloads.remove(&prev_wv_id);
+                    drop(self.retry_contexts.remove(idx));
+                    self.sync_retry_registry();
+                    self.sync_ui();
+                    return;
+                }
+                if !self.active_downloads.contains_key(&id) {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let db_id = self.storage.lock().ok().and_then(|g| {
+                        g.insert_download(&url, &file_name, &path, &mime_type, bytes_total, now)
+                            .ok()
+                    });
+                    if let Some(db_id) = db_id {
+                        self.active_downloads.insert(id, db_id);
+                    }
+                }
+                let mut matched = false;
+                for c in &mut self.retry_contexts {
+                    if c.download_id.is_none() && same_retry_target(&c.url, &url) {
+                        c.download_id = Some(id);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    // Redirects can change the DownloadStarting URL; bind a single pending retry context.
+                    let unmatched: Vec<usize> = self
+                        .retry_contexts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.download_id.is_none() && c.created_at.elapsed() < Duration::from_secs(30))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if unmatched.len() == 1 {
+                        self.retry_contexts[unmatched[0]].download_id = Some(id);
                     }
                 }
                 self.sync_ui();
@@ -1612,47 +2588,159 @@ impl Browser {
                 path,
                 error,
             } => {
-                let mut should_sync = false;
-                if let Ok(mut g) = self.downloads.lock() {
-                    if let Some(d) = g.iter_mut().find(|d| d.id == id) {
-                        let status_changed = d.status != status;
-                        let mut total = if bytes_total > 0 { bytes_total } else { d.bytes_total };
-                        let mut bytes = bytes_received.max(0);
-                        if status == "completed" {
-                            if total == 0 && !path.is_empty() {
-                                total = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+                let mut persisted = false;
+                if let Some(db_id) = self.active_downloads.get(&id).copied() {
+                    if let Ok(g) = self.storage.lock() {
+                        if let Some(current) = g.get_download(db_id) {
+                            let mut total = if bytes_total > 0 { bytes_total } else { current.bytes_total };
+                            let mut bytes = bytes_received.max(0);
+                            let meta_path = if !path.is_empty() { path.as_str() } else { current.path.as_str() };
+                            if status == "completed" {
+                                if total == 0 && !meta_path.is_empty() {
+                                    total = std::fs::metadata(meta_path).map(|m| m.len() as i64).unwrap_or(0);
+                                }
+                                if bytes == 0 {
+                                    bytes = total;
+                                }
                             }
-                            if bytes == 0 {
-                                bytes = total;
+                            let completed_at = if status == "completed" {
+                                current.completed_at.or_else(|| {
+                                    Some(
+                                        SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_secs() as i64,
+                                    )
+                                })
+                            } else {
+                                current.completed_at
+                            };
+                            let stored_error = if status == "running" || status == "completed" {
+                                ""
+                            } else {
+                                error.as_str()
+                            };
+                            let changed = current.bytes_downloaded != bytes
+                                || current.bytes_total != total
+                                || current.status != status
+                                || (!path.is_empty() && current.path != path)
+                                || current.error != stored_error
+                                || current.completed_at != completed_at;
+                            if changed {
+                                persisted = g
+                                    .update_download(
+                                        db_id,
+                                        bytes,
+                                        total,
+                                        status,
+                                        &path,
+                                        stored_error,
+                                        completed_at,
+                                    )
+                                    .unwrap_or(false);
                             }
-                        }
-                        let changed = status_changed
-                            || d.bytes_downloaded != bytes
-                            || d.bytes_total != total
-                            || d.status == "running"
-                            || d.error != error;
-                        d.bytes_downloaded = bytes;
-                        d.bytes_total = total;
-                        d.status = status;
-                        if !path.is_empty() {
-                            d.path = path;
-                        }
-                        d.error = error;
-                        if status_changed {
-                            d.last_emit = Instant::now();
-                            should_sync = true;
-                        } else if changed && d.last_emit.elapsed() >= Duration::from_millis(120) {
-                            d.last_emit = Instant::now();
-                            should_sync = true;
                         }
                     }
                 }
-                if should_sync {
+                let terminal = matches!(status, "completed" | "failed" | "cancelled");
+                if terminal {
+                    self.retry_contexts.retain(|c| c.download_id != Some(id));
+                    self.sync_retry_registry();
+                }
+                if persisted && (terminal || self.download_ui_at.elapsed() >= Duration::from_millis(120)) {
+                    self.download_ui_at = Instant::now();
                     self.sync_ui();
                 }
             }
+            UserEvent::DownloadsChanged => {
+                self.sync_ui();
+            }
+            UserEvent::OpenExternalTab { replace_id, url, private } => {
+                let safe_external = url::Url::parse(&url)
+                    .map(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.host_str().is_some()
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                            && !is_privileged_protocol_url(&url)
+                    })
+                    .unwrap_or(false);
+                if safe_external {
+                    let replace_trusted = self
+                        .index(replace_id)
+                        .map(|i| self.tabs[i].trusted)
+                        .unwrap_or(false);
+                    if replace_trusted {
+                        let _ = self.replace_trusted_tab_with_content(replace_id, &url, private);
+                    } else {
+                        let _ = self.new_content_tab(&url, private);
+                    }
+                }
+            }
+            UserEvent::RetryDownload { id } => {
+                self.retry_contexts.retain(|c| {
+                    c.download_id.is_some() || c.created_at.elapsed() < Duration::from_secs(30)
+                });
+                self.sync_retry_registry();
+                let record = self.storage.lock().ok().and_then(|g| g.get_download(id));
+                let Some(record) = record else { return };
+                // The reservation made by the API is consumed here; live contexts take over.
+                release_retry_reservation(&record.url);
+                if !matches!(record.status.as_str(), "failed" | "cancelled" | "interrupted") {
+                    return;
+                }
+                let Some(url) = parse_safe_http_url(&record.url) else {
+                    return;
+                };
+                if self
+                    .retry_contexts
+                    .iter()
+                    .any(|c| same_retry_target(&c.url, &record.url))
+                {
+                    return;
+                }
+                let active_same_url = self
+                    .storage
+                    .lock()
+                    .ok()
+                    .map(|g| {
+                        g.list_downloads().iter().any(|d| {
+                            matches!(d.status.as_str(), "running" | "pending")
+                                && same_retry_target(&d.url, &record.url)
+                        })
+                    })
+                    .unwrap_or(false);
+                if active_same_url {
+                    return;
+                }
+                if let Ok(webview) = self.start_retry_download(url.as_str()) {
+                    self.retry_contexts.push(RetryContext {
+                        url: record.url,
+                        download_id: None,
+                        created_at: Instant::now(),
+                        _webview: webview,
+                    });
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(30));
+                        let _ = proxy.send_event(UserEvent::PruneRetryContexts);
+                    });
+                }
+                self.sync_retry_registry();
+                self.sync_ui();
+            }
+            UserEvent::PruneRetryContexts => {
+                self.retry_contexts.retain(|c| {
+                    c.download_id.is_some() || c.created_at.elapsed() < Duration::from_secs(30)
+                });
+                self.sync_retry_registry();
+            }
             UserEvent::Exit => {}
         }
+    }
+
+    fn sync_retry_registry(&self) {
+        set_retry_contexts(self.retry_contexts.iter().map(|c| c.url.clone()).collect());
     }
 
     fn open_or_focus_internal(&mut self, target_url: &str) {
@@ -1727,10 +2815,7 @@ impl Browser {
             UiCommand::Navigate { input } => {
                 self.hide_omnibox();
                 let url = omnibox::resolve_with_engine(&input, &self.settings.search_engine);
-                if let Some(t) = self.tabs.get(self.active) {
-                    let _ = t.webview.load_url(&url);
-                    let _ = t.webview.focus();
-                }
+                self.navigate_active_to(&url);
             }
             UiCommand::OmniboxUpdate { query, x, y, width } => {
                 self.update_omnibox(query, x as f64, y as f64, width as f64);
@@ -1754,15 +2839,11 @@ impl Browser {
                 }
                 self.hide_omnibox();
                 let url = omnibox::resolve_with_engine(&fallback, &self.settings.search_engine);
-                if let Some(t) = self.tabs.get(self.active) {
-                    let _ = t.webview.load_url(&url);
-                    let _ = t.webview.focus();
-                }
+                self.navigate_active_to(&url);
             }
             UiCommand::Home => {
-                if let Some(t) = self.tabs.get(self.active) {
-                    let _ = t.webview.load_url(HOME);
-                }
+                self.exit_all_fullscreen();
+                self.open_or_focus_internal(HOME);
             }
             UiCommand::Back => {
                 if let Some(t) = self.tabs.get(self.active) {
@@ -1929,5 +3010,1027 @@ impl Browser {
             }
             UiCommand::Print => self.eval_active("window.print()"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wry::http::{HeaderValue, Request};
+
+    fn test_auth() -> ApiAuth {
+        ApiAuth::new("test-api-token", None)
+    }
+
+    fn test_sink() -> EventSink {
+        EventSink(Arc::new(|_| {}))
+    }
+
+    fn request(method: &str, uri: &str, body: &str) -> Request<Vec<u8>> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(body.as_bytes().to_vec())
+            .unwrap()
+    }
+
+    fn with_token(mut req: Request<Vec<u8>>, token: &str) -> Request<Vec<u8>> {
+        req.headers_mut()
+            .insert(API_TOKEN_HEADER, HeaderValue::from_str(token).unwrap());
+        req
+    }
+
+    fn with_origin(mut req: Request<Vec<u8>>, origin: &str) -> Request<Vec<u8>> {
+        req.headers_mut()
+            .insert("origin", HeaderValue::from_str(origin).unwrap());
+        req
+    }
+
+    fn call(
+        auth: &ApiAuth,
+        req: Request<Vec<u8>>,
+        storage: &Arc<Mutex<Storage>>,
+        cache: &Arc<SuggestCache>,
+        sink: &EventSink,
+    ) -> ProtocolResponse {
+        build_trusted_ui_protocol_response(req, storage, cache, sink, auth)
+    }
+
+    fn json_body(resp: &ProtocolResponse) -> serde_json::Value {
+        serde_json::from_slice(resp.body()).unwrap()
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nuvora_protocol_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn add_completed_download(storage: &Storage, path: &Path) -> i64 {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download.bin".to_string());
+        let path_str = path.to_string_lossy().into_owned();
+        let id = storage
+            .insert_download(
+                "https://example.com/download",
+                &file_name,
+                &path_str,
+                "application/octet-stream",
+                4,
+                1_700_000_000,
+            )
+            .unwrap();
+        assert!(storage
+            .update_download(id, 4, 4, "completed", &path_str, "", Some(1_700_000_001))
+            .unwrap());
+        id
+    }
+
+    #[test]
+    fn api_requires_token_and_never_echoes_it() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+
+        let missing = call(
+            &auth,
+            request("GET", "/api/settings", ""),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(missing.status(), 401);
+        assert_eq!(json_body(&missing)["ok"], false);
+        assert!(missing.headers().get("access-control-allow-origin").is_none());
+
+        let wrong = call(
+            &auth,
+            with_token(request("GET", "/api/settings", ""), "wrong-token"),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(wrong.status(), 401);
+
+        let unauthed_post = call(
+            &auth,
+            with_origin(
+                request("POST", "/api/settings", "{}"),
+                INTERNAL_UI_ORIGIN,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(unauthed_post.status(), 401);
+
+        let trusted = call(
+            &auth,
+            with_token(
+                request("GET", "/api/settings", ""),
+                "test-api-token",
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(trusted.status(), 200);
+        assert!(trusted.headers().get("access-control-allow-origin").is_none());
+        let body = String::from_utf8_lossy(trusted.body());
+        assert!(body.contains("profile_name"));
+        assert!(!body.contains("test-api-token"));
+    }
+
+    #[test]
+    fn api_rejects_cross_origin_missing_or_malformed_origins() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+
+        let untrusted_cases = [
+            ("https://evil.example", "POST"),
+            ("http://brows.internal.evil.example", "POST"),
+            ("http://brows.internal/forged", "POST"),
+            ("not-a-url", "POST"),
+            ("null", "POST"),
+            ("https://evil.example", "GET"),
+        ];
+        for (origin, method) in untrusted_cases {
+            let req = with_origin(
+                with_token(
+                    request(method, "/api/settings", "{}"),
+                    "test-api-token",
+                ),
+                origin,
+            );
+            let resp = call(&auth, req, &storage, &cache, &sink);
+            assert_eq!(resp.status(), 403, "origin={origin} method={method}");
+            assert!(
+                resp.headers().get("access-control-allow-origin").is_none(),
+                "rejected response must not advertise CORS for origin={origin}"
+            );
+        }
+
+        let missing_origin = with_token(
+            request("POST", "/api/settings", "{}"),
+            "test-api-token",
+        );
+        let resp = call(&auth, missing_origin, &storage, &cache, &sink);
+        assert_eq!(resp.status(), 403);
+        assert_eq!(json_body(&resp)["ok"], false);
+    }
+
+    #[test]
+    fn trusted_ui_can_read_write_and_receives_injected_token() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+
+        let mut cfg = storage.lock().unwrap().load_settings();
+        cfg.profile_name = "Trusted UI".to_string();
+        let payload = serde_json::to_string(&cfg).unwrap();
+        let req = with_origin(
+            with_token(
+                request("POST", "/api/settings", &payload),
+                "test-api-token",
+            ),
+            INTERNAL_UI_ORIGIN,
+        );
+        let resp = call(&auth, req, &storage, &cache, &sink);
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            INTERNAL_UI_ORIGIN
+        );
+        assert_ne!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "*"
+        );
+        assert_eq!(
+            storage.lock().unwrap().load_settings().profile_name,
+            "Trusted UI"
+        );
+
+        let html = call(
+            &auth,
+            request("GET", "/newtab", ""),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(html.status(), 200);
+        assert_eq!(
+            html.headers()
+                .get("x-frame-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "SAMEORIGIN"
+        );
+        assert!(html.headers().get("access-control-allow-origin").is_none());
+        let body = String::from_utf8_lossy(html.body());
+        assert!(body.contains("window.__NUVORA_API_TOKEN=\"test-api-token\""));
+    }
+
+    #[test]
+    fn dev_origin_is_explicitly_trusted_without_wildcard_cors() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = ApiAuth::new("test-api-token", Some("http://localhost:5173".to_string()));
+
+        let mut cfg = storage.lock().unwrap().load_settings();
+        cfg.profile_name = "Dev UI".to_string();
+        let payload = serde_json::to_string(&cfg).unwrap();
+        let req = with_origin(
+            with_token(
+                request("POST", "/api/settings", &payload),
+                "test-api-token",
+            ),
+            "http://localhost:5173",
+        );
+        let resp = call(&auth, req, &storage, &cache, &sink);
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "http://localhost:5173"
+        );
+        assert_eq!(storage.lock().unwrap().load_settings().profile_name, "Dev UI");
+
+        let preflight = call(
+            &auth,
+            with_origin(
+                request("OPTIONS", "/api/settings", ""),
+                "http://localhost:5173",
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(preflight.status(), 204);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "http://localhost:5173"
+        );
+        assert!(preflight
+            .headers()
+            .get("access-control-allow-headers")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("x-nuvora-api-token"));
+
+        let bad_preflight = call(
+            &auth,
+            with_origin(
+                request("OPTIONS", "/api/settings", ""),
+                "https://evil.example",
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(bad_preflight.status(), 403);
+        assert!(bad_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+    }
+
+    #[test]
+    fn remote_pages_cannot_invoke_privileged_download_actions() {
+        let dir = temp_dir("remote");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let missing = dir.join("not-there.lnk");
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let (id, missing_id) = {
+            let g = storage.lock().unwrap();
+            (
+                add_completed_download(&g, &victim),
+                add_completed_download(&g, &missing),
+            )
+        };
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+        let remote = "https://evil.example";
+
+        let delete_body = serde_json::json!({"id": id, "confirm": true}).to_string();
+        let no_token = call(
+            &auth,
+            with_origin(
+                request("POST", "/api/downloads/delete-file", &delete_body),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(no_token.status(), 401);
+        assert!(victim.exists());
+        assert!(storage.lock().unwrap().get_download(id).is_some());
+
+        let leaked_token = call(
+            &auth,
+            with_origin(
+                with_token(
+                    request("POST", "/api/downloads/delete-file", &delete_body),
+                    "test-api-token",
+                ),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(leaked_token.status(), 403);
+        assert!(victim.exists());
+        assert!(storage.lock().unwrap().get_download(id).is_some());
+
+        let open_body = serde_json::json!({"id": missing_id, "confirm": true}).to_string();
+        let open_resp = call(
+            &auth,
+            with_origin(
+                with_token(
+                    request("POST", "/api/downloads/open-file", &open_body),
+                    "test-api-token",
+                ),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(open_resp.status(), 403);
+
+        let original_dir = storage.lock().unwrap().load_settings().download_dir;
+        let location_body = serde_json::json!({"path": "C:\\NuvoraEvil"}).to_string();
+        let location_resp = call(
+            &auth,
+            with_origin(
+                with_token(
+                    request("POST", "/api/downloads/location", &location_body),
+                    "test-api-token",
+                ),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(location_resp.status(), 403);
+        assert_eq!(
+            storage.lock().unwrap().load_settings().download_dir,
+            original_dir
+        );
+
+        let remove_body = serde_json::json!({"id": id}).to_string();
+        let remove_resp = call(
+            &auth,
+            with_origin(
+                with_token(
+                    request("POST", "/api/downloads/remove", &remove_body),
+                    "test-api-token",
+                ),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(remove_resp.status(), 403);
+        assert!(storage.lock().unwrap().get_download(id).is_some());
+
+        let clear_resp = call(
+            &auth,
+            with_origin(
+                with_token(
+                    request("POST", "/api/downloads/clear", "{}"),
+                    "test-api-token",
+                ),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(clear_resp.status(), 403);
+        assert!(storage.lock().unwrap().get_download(id).is_some());
+
+        let read_resp = call(
+            &auth,
+            with_origin(
+                with_token(
+                    request("GET", "/api/downloads", ""),
+                    "test-api-token",
+                ),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(read_resp.status(), 403);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executable_and_shell_action_downloads_require_confirmation() {
+        let dir = temp_dir("executables");
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+
+        for ext in downloads::EXECUTABLE_EXTENSIONS {
+            let file = dir.join(format!("sample.{ext}"));
+            std::fs::write(&file, b"test").unwrap();
+            let id = {
+                let g = storage.lock().unwrap();
+                add_completed_download(&g, &file)
+            };
+            let body = serde_json::json!({"id": id, "confirm": false}).to_string();
+            let mut req = request("POST", "/api/downloads/open-file", &body);
+            req.headers_mut().insert(
+                "content-type",
+                HeaderValue::from_static("application/json"),
+            );
+            let req = with_origin(with_token(req, "test-api-token"), INTERNAL_UI_ORIGIN);
+            let resp = call(&auth, req, &storage, &cache, &sink);
+            assert_eq!(resp.status(), 200, "extension .{ext}");
+            let val = json_body(&resp);
+            assert_eq!(val["ok"], false, "extension .{ext} must not open");
+            assert!(
+                val["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("confirmation"),
+                "extension .{ext} must return a confirmation error: {val}"
+            );
+            assert!(file.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusted_ui_receives_token_but_content_tabs_never_do() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+        let token = "test-api-token";
+
+        for path in TRUSTED_INTERNAL_PATHS {
+            let trusted = call(
+                &auth,
+                request("GET", path, ""),
+                &storage,
+                &cache,
+                &sink,
+            );
+            assert_eq!(trusted.status(), 200, "trusted path {path}");
+            let html = String::from_utf8_lossy(trusted.body());
+            assert!(
+                html.contains("window.__NUVORA_API_TOKEN=\"test-api-token\""),
+                "trusted path {path} must receive the token"
+            );
+            assert_eq!(
+                trusted.headers().get("cache-control").unwrap(),
+                "no-store",
+                "token-bearing HTML on {path} must not be cached"
+            );
+            assert!(trusted.headers().get("content-security-policy").is_some());
+
+            let content = build_content_protocol_response(request("GET", path, ""));
+            let content_body = String::from_utf8_lossy(content.body());
+            assert!(
+                !content_body.contains(token),
+                "content tab protocol must never serve the API token for {path}"
+            );
+            assert!(
+                !content_body.contains("__NUVORA_API_TOKEN"),
+                "content tab protocol must not inject the token script for {path}"
+            );
+        }
+
+        for (path, expected_status) in [
+            ("/settings", 200),
+            ("/history", 200),
+            ("/newtab", 200),
+            ("/", 200),
+            ("/arbitrary", 404),
+            ("/settings/extra", 404),
+            ("/brows.internal.evil", 404),
+            ("/api/settings", 403),
+        ] {
+            let resp = build_content_protocol_response(request("GET", path, ""));
+            assert_eq!(resp.status().as_u16(), expected_status, "content path {path}");
+            let body = String::from_utf8_lossy(resp.body());
+            assert!(!body.contains(token), "content path {path} leaked token");
+            assert!(!body.contains("__NUVORA_API_TOKEN"), "content path {path} leaked token script");
+            assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        }
+
+        for path in ["/arbitrary", "/settings/extra", "/api/settings"] {
+            let trusted = call(&auth, request("GET", path, ""), &storage, &cache, &sink);
+            let body = String::from_utf8_lossy(trusted.body());
+            assert!(!body.contains("__NUVORA_API_TOKEN"), "trusted {path} must not inject token");
+        }
+    }
+
+    #[test]
+    fn token_html_sets_restrictive_csp_nonce_and_no_store_headers() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+
+        let resp = call(
+            &auth,
+            request("GET", "/settings", ""),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(resp.status(), 200);
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'self' 'nonce-"));
+        assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("base-uri 'none'"));
+        assert!(csp.contains("frame-ancestors 'self'"));
+        assert!(csp.contains("frame-src 'none'"));
+        assert!(csp.contains("form-action 'self'"));
+
+        let marker = "script-src 'self' 'nonce-";
+        let start = csp.find(marker).unwrap() + marker.len();
+        let end = csp[start..].find('\'').unwrap() + start;
+        let nonce = &csp[start..end];
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let body = String::from_utf8_lossy(resp.body());
+        assert!(body.contains(&format!(
+            "<script nonce=\"{nonce}\">window.__NUVORA_API_TOKEN=\"test-api-token\";</script>"
+        )));
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(resp.headers().get("pragma").unwrap(), "no-cache");
+        assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "SAMEORIGIN");
+        assert_eq!(resp.headers().get("referrer-policy").unwrap(), "no-referrer");
+    }
+
+    #[test]
+    fn sensitive_api_responses_disable_caching() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+        let payload = serde_json::to_string(&storage.lock().unwrap().load_settings()).unwrap();
+
+        let get = call(
+            &auth,
+            with_token(
+                request("GET", "/api/settings", ""),
+                "test-api-token",
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(get.status(), 200);
+        assert_eq!(get.headers().get("cache-control").unwrap(), "no-store");
+
+        let post = call(
+            &auth,
+            with_origin(
+                with_token(request("POST", "/api/settings", &payload), "test-api-token"),
+                INTERNAL_UI_ORIGIN,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(post.status(), 200);
+        assert_eq!(post.headers().get("cache-control").unwrap(), "no-store");
+
+        let denied = call(
+            &auth,
+            request("GET", "/api/settings", ""),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(denied.status(), 401);
+        assert_eq!(denied.headers().get("cache-control").unwrap(), "no-store");
+    }
+
+    #[test]
+    fn csprng_tokens_are_prefixed_hex_and_independent() {
+        let api_a = generate_api_token().unwrap();
+        let api_b = generate_api_token().unwrap();
+        let ipc_a = generate_ipc_secret().unwrap();
+        let ipc_b = generate_ipc_secret().unwrap();
+
+        let hex_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+        assert!(api_a.starts_with("nv_api_"));
+        assert_eq!(api_a.len(), "nv_api_".len() + 64);
+        assert!(hex_ok(&api_a["nv_api_".len()..]));
+        assert!(api_b.starts_with("nv_api_"));
+        assert!(hex_ok(&api_b["nv_api_".len()..]));
+
+        assert!(ipc_a.starts_with("nv_"));
+        assert_eq!(ipc_a.len(), "nv_".len() + 64);
+        assert!(hex_ok(&ipc_a["nv_".len()..]));
+        assert!(ipc_b.starts_with("nv_"));
+        assert!(hex_ok(&ipc_b["nv_".len()..]));
+
+        assert_ne!(api_a, api_b);
+        assert_ne!(ipc_a, ipc_b);
+        assert_ne!(api_a, ipc_a);
+        assert_ne!(api_b, ipc_b);
+        assert_ne!(api_a, ipc_b);
+
+        let mut req = with_token(
+            request("GET", "/api/settings", ""),
+            &api_a,
+        );
+        assert!(constant_time_eq(api_a.as_bytes(), api_a.as_bytes()));
+        assert!(!constant_time_eq(api_a.as_bytes(), api_b.as_bytes()));
+        req.headers_mut().insert(
+            API_TOKEN_HEADER,
+            HeaderValue::from_str(&api_b).unwrap(),
+        );
+        let auth = ApiAuth::new(&api_a, None);
+        assert!(!auth.token_matches(&req));
+    }
+
+    #[test]
+    fn ui_token_init_script_is_scoped_to_trusted_top_level_origins() {
+        let auth = ApiAuth::new("secret-token", Some("http://localhost:5173".to_string()));
+        let script = build_ui_token_script("secret-token", &auth);
+        assert!(script.contains("window.top!==window"));
+        assert!(script.contains("allowed.indexOf(window.location.origin)===-1"));
+        assert!(script.contains("window.__NUVORA_API_TOKEN=\"secret-token\""));
+        assert!(script.contains("\"http://brows.internal\""));
+        assert!(script.contains("\"http://localhost:5173\""));
+        assert!(!script.contains("evil.example"));
+    }
+
+    #[test]
+    fn ui_surface_navigation_rejects_untrusted_or_lookalike_urls() {
+        let auth = ApiAuth::new("test-api-token", Some("http://localhost:5173".to_string()));
+        for allowed in [
+            "http://brows.internal/",
+            "http://brows.internal/newtab",
+            "http://brows.internal/settings",
+            "http://brows.internal/history",
+            "http://brows.internal/downloads",
+            "http://brows.internal/chrome?surface=chrome",
+            "http://localhost:5173/?surface=chrome",
+        ] {
+            assert!(is_allowed_ui_surface_navigation(allowed, &auth), "allowed: {allowed}");
+        }
+        for denied in [
+            "http://brows.internal.evil.example/settings",
+            "http://brows.internal@evil.example/settings",
+            "http://user@brows.internal/settings",
+            "http://brows.internal:8080/settings",
+            "https://brows.internal/settings",
+            "http://brows.internal/arbitrary",
+            "http://brows.internal/settings/extra",
+            "http://localhost:5173.evil.example/",
+            "http://localhost:5173@evil.example/",
+            "https://evil.example/",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(!is_allowed_ui_surface_navigation(denied, &auth), "denied: {denied}");
+        }
+    }
+
+    #[test]
+    fn content_navigation_allows_only_http_and_https() {
+        for blocked in [
+            "http://brows.internal/newtab",
+            "http://brows.internal/settings",
+            "http://brows.internal:80/",
+            "http://brows.internal.evil.example/newtab",
+            "http://brows.newtab",
+            "brows://settings",
+            "nuvora://history",
+            "chrome://settings",
+            "https://brows.evil.example/",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:https://example.com/8f5a",
+            "javascript:alert(1)",
+            "about:blank",
+            "vbscript:msgbox(1)",
+            "https://user:pass@example.com/file.bin",
+            "https://user@example.com/file.bin",
+            "https://@example.com/file.bin",
+            "https://example.com/file name.bin",
+            "//example.com/no-scheme",
+        ] {
+            assert!(!is_allowed_content_navigation(blocked), "blocked: {blocked}");
+        }
+        for allowed in [
+            "https://example.com/",
+            "http://example.com/path?q=1",
+            "https://example.com/download%20file.bin",
+        ] {
+            assert!(is_allowed_content_navigation(allowed), "allowed: {allowed}");
+        }
+        assert!(is_trusted_internal_url("http://brows.internal/newtab"));
+        assert!(is_trusted_internal_url("http://brows.internal/settings"));
+        assert!(is_trusted_internal_url("http://brows.internal/history"));
+        assert!(!is_trusted_internal_url("http://brows.internal.evil/newtab"));
+        assert!(!is_trusted_internal_url("http://brows.internal/arbitrary"));
+        assert!(!is_trusted_internal_url("http://brows.internal:8080/settings"));
+        assert!(!is_trusted_internal_url("https://brows.internal/settings"));
+        assert!(!is_trusted_internal_url("http://user@brows.internal/settings"));
+    }
+
+    #[test]
+    fn retry_attempt_matches_redirected_previous_attempt() {
+        assert!(retry_attempt_matches(
+            "https://example.com/start.bin",
+            None,
+            "https://example.com/start.bin"
+        ));
+        assert!(retry_attempt_matches(
+            "https://example.com/start.bin",
+            Some("https://cdn.example/final.bin"),
+            "https://cdn.example/final.bin"
+        ));
+        assert!(!retry_attempt_matches(
+            "https://example.com/a.bin",
+            Some("https://cdn.example/a.bin"),
+            "https://example.com/b.bin"
+        ));
+    }
+
+    #[test]
+    fn retry_url_validation_rejects_credentials_and_non_http_schemes() {
+        for rejected in [
+            "",
+            " https://example.com/file.bin",
+            "https://example.com/file.bin ",
+            "https://example.com/file name.bin",
+            "https://user:pass@example.com/file.bin",
+            "https://user@example.com/file.bin",
+            "https://@example.com/file.bin",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "data:text/html,hello",
+            "blob:https://example.com/id",
+            "ftp://example.com/file.bin",
+            "//example.com/file.bin",
+        ] {
+            assert!(parse_safe_http_url(rejected).is_none(), "rejected: {rejected}");
+        }
+        assert!(parse_safe_http_url("https://example.com/file.bin").is_some());
+        assert!(parse_safe_http_url("http://example.com/a%20b.bin?x=1").is_some());
+    }
+
+    #[test]
+    fn download_retry_rejects_active_duplicates_and_unsafe_urls() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+        let now = 1_700_000_000;
+
+        let make_failed = |g: &Storage, url: &str| {
+            let id = g
+                .insert_download(url, "file.bin", "", "", 0, now)
+                .unwrap();
+            assert!(g
+                .update_download(id, 0, 0, "failed", "", "Network error", None)
+                .unwrap());
+            id
+        };
+
+        let credential_id;
+        let duplicate_id;
+        let valid_id;
+        {
+            let g = storage.lock().unwrap();
+            credential_id = make_failed(&g, "https://user:pass@example.com/file.bin");
+            duplicate_id = make_failed(&g, "https://example.com/same.bin");
+            g.insert_download(
+                "https://example.com/same.bin",
+                "same.bin",
+                "",
+                "",
+                0,
+                now + 1,
+            )
+            .unwrap();
+            valid_id = make_failed(&g, "https://example.com/ok.bin");
+        }
+
+        let retry = |id: i64| {
+            let body = serde_json::json!({ "id": id }).to_string();
+            let req = with_origin(
+                with_token(
+                    request("POST", "/api/downloads/retry", &body),
+                    "test-api-token",
+                ),
+                INTERNAL_UI_ORIGIN,
+            );
+            call(&auth, req, &storage, &cache, &sink)
+        };
+
+        let credential_resp = retry(credential_id);
+        assert_eq!(credential_resp.status(), 200);
+        assert_eq!(json_body(&credential_resp)["ok"], false);
+
+        let duplicate_resp = retry(duplicate_id);
+        assert_eq!(duplicate_resp.status(), 200);
+        assert_eq!(json_body(&duplicate_resp)["ok"], false);
+        assert!(json_body(&duplicate_resp)["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("progress"));
+
+        let valid_resp = retry(valid_id);
+        assert_eq!(valid_resp.status(), 200);
+        assert_eq!(json_body(&valid_resp)["ok"], true);
+    }
+
+    #[test]
+    fn duplicate_retry_is_rejected_without_second_event() {
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+        let now = 1_700_000_000;
+        let (a, b, c) = {
+            let g = storage.lock().unwrap();
+            let mut mk = |url: &str, t: i64| {
+                let id = g.insert_download(url, "f.bin", "", "", 0, t).unwrap();
+                assert!(g.update_download(id, 0, 0, "failed", "", "err", None).unwrap());
+                id
+            };
+            (
+                mk("https://dup-retry.example/a.bin", now),
+                mk("https://dup-retry.example/a.bin", now + 1),
+                mk("https://redirect-retry.example/start.bin", now + 2),
+            )
+        };
+        let retry = |id: i64| {
+            let body = serde_json::json!({ "id": id }).to_string();
+            let req = with_origin(
+                with_token(request("POST", "/api/downloads/retry", &body), "test-api-token"),
+                INTERNAL_UI_ORIGIN,
+            );
+            json_body(&call(&auth, req, &storage, &cache, &sink))
+        };
+        assert_eq!(retry(a)["ok"], true);
+        // Same id and a different failed row for the same target are both duplicates.
+        let again = retry(a);
+        assert_eq!(again["ok"], false);
+        assert!(again["error"].as_str().unwrap().contains("progress"));
+        assert_eq!(retry(b)["ok"], false);
+
+        // A live retry context whose download was redirected (history row URL differs
+        // from the original target) must still count as active.
+        set_retry_contexts(vec!["https://redirect-retry.example/start.bin".to_string()]);
+        {
+            let g = storage.lock().unwrap();
+            let id = g
+                .insert_download("https://cdn.redirect-retry.example/final.bin", "f.bin", "", "", 0, now + 3)
+                .unwrap();
+            assert_eq!(g.get_download(id).unwrap().status, "running");
+        }
+        let redirected = retry(c);
+        assert_eq!(redirected["ok"], false);
+        assert!(redirected["error"].as_str().unwrap().contains("progress"));
+        set_retry_contexts(Vec::new());
+        // No history rows were created by rejected retries.
+        assert_eq!(storage.lock().unwrap().list_downloads().len(), 4);
+    }
+
+    #[test]
+    fn retry_registry_reserves_once_and_releases() {
+        assert!(reserve_retry("https://registry-test.example/x.bin"));
+        assert!(!reserve_retry("https://registry-test.example/x.bin"));
+        release_retry_reservation("https://registry-test.example/x.bin");
+        assert!(reserve_retry("https://registry-test.example/x.bin"));
+        release_retry_reservation("https://registry-test.example/x.bin");
+    }
+
+    #[test]
+    fn active_downloads_cannot_be_removed_from_history() {
+        let dir = temp_dir("active-remove");
+        let file = dir.join("finished.bin");
+        std::fs::write(&file, b"done").unwrap();
+        let storage = Arc::new(Mutex::new(Storage::in_memory().unwrap()));
+        let cache = SuggestCache::new();
+        let sink = test_sink();
+        let auth = test_auth();
+
+        let (running_id, pending_id, completed_id) = {
+            let g = storage.lock().unwrap();
+            let running = g
+                .insert_download(
+                    "https://example.com/r.bin",
+                    "r.bin",
+                    "",
+                    "application/octet-stream",
+                    100,
+                    100,
+                )
+                .unwrap();
+            let pending = g
+                .insert_download(
+                    "https://example.com/p.bin",
+                    "p.bin",
+                    "",
+                    "application/octet-stream",
+                    100,
+                    101,
+                )
+                .unwrap();
+            assert!(g
+                .update_download(pending, 0, 100, "pending", "", "", None)
+                .unwrap());
+            let completed = add_completed_download(&g, &file);
+            (running, pending, completed)
+        };
+
+        for id in [running_id, pending_id] {
+            let body = serde_json::json!({"id": id}).to_string();
+            let req = with_origin(
+                with_token(request("POST", "/api/downloads/remove", &body), "test-api-token"),
+                INTERNAL_UI_ORIGIN,
+            );
+            let resp = call(&auth, req, &storage, &cache, &sink);
+            assert_eq!(resp.status(), 200);
+            assert_eq!(json_body(&resp)["ok"], false);
+            let g = storage.lock().unwrap();
+            assert!(g.get_download(id).is_some());
+            assert!(
+                !g.delete_download(id),
+                "storage layer must also refuse active removal"
+            );
+            assert!(g.get_download(id).is_some());
+        }
+
+        let body = serde_json::json!({"id": completed_id}).to_string();
+        let req = with_origin(
+            with_token(request("POST", "/api/downloads/remove", &body), "test-api-token"),
+            INTERNAL_UI_ORIGIN,
+        );
+        let resp = call(&auth, req, &storage, &cache, &sink);
+        assert_eq!(resp.status(), 200);
+        assert_eq!(json_body(&resp)["ok"], true);
+        assert!(storage.lock().unwrap().get_download(completed_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

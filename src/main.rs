@@ -2,6 +2,7 @@
 
 mod adblock;
 mod browser;
+mod downloads;
 mod privacy;
 mod storage;
 

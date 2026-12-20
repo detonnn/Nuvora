@@ -1,6 +1,6 @@
 [package]
 name = "nuvora"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 authors = ["Nuvora"]
 description = "Nuvora — Explore Beyond."
@@ -23,10 +23,11 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # Fase 2: update filter list + DoH
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 reqwest = { version = "0.12", features = ["json"] }
+getrandom = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = "z"

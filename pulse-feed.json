@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "items": [
+    {
+      "id": "announcement-pulse-launch",
+      "category": "announcements",
+      "title": "Nuvora Pulse is available",
+      "body": "Nuvora Pulse is an optional notification center for Nuvora news, releases, tips and announcements. Choose categories, sync frequency and quiet hours in Settings.",
+      "published_at": 1796083200
+    },
+    {
+      "id": "news-open-source-github",
+      "category": "news",
+      "title": "Nuvora is open source on GitHub",
+      "body": "Follow development, report issues and browse releases at github.com/detonnn/Nuvora.",
+      "published_at": 1796083200,
+      "url": "https://github.com/detonnn/Nuvora"
+    },
+    {
+      "id": "tip-private-tabs",
+      "category": "tips",
+      "title": "Browse privately with Private tabs",
+      "body": "Open the menu and start a Private tab to keep browsing out of history and disable remote search suggestions.",
+      "published_at": 1796083200
+    },
+    {
+      "id": "tip-nuvora-shields",
+      "category": "tips",
+      "title": "Block ads and trackers with Nuvora Shields",
+      "body": "Nuvora Shields are on by default. Toggle them from the menu if a site needs to load without blocking.",
+      "published_at": 1796083200
+    },
+    {
+      "id": "tip-https-upgrade",
+      "category": "tips",
+      "title": "Upgrade connections to HTTPS",
+      "body": "Enable HTTPS upgrading in Settings, Shields and Privacy to automatically secure non-local links.",
+      "published_at": 1796083200
+    }
+  ]
+}

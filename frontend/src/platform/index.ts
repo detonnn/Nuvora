@@ -8,6 +8,7 @@ declare global {
   interface Window {
     __NUVORA_PLATFORM?: NuvoraPlatform;
     __NUVORA_SESSION_TOKEN?: string;
+    __NUVORA_API_TOKEN?: string;
     NuvoraAndroid?: {
       postMessage: (rawJson: string) => void;
     };

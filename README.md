@@ -90,7 +90,7 @@ Each release includes platform binaries and a `SHA256SUMS.txt` checksum file.
 Each release includes a `SHA256SUMS.txt` file. You can verify your download:
 
 ```powershell
-# Windows (PowerShell) — replace <version> with the release version (e.g. 1.2.1)
+# Windows (PowerShell) — replace <version> with the release version (e.g. 1.2.2)
 Get-FileHash .\Nuvora-Setup-x64-v<version>.exe -Algorithm SHA256
 Get-FileHash .\Nuvora-Android-v<version>.apk -Algorithm SHA256
 ```
@@ -242,8 +242,8 @@ Pushing a semantic version tag triggers [`.github/workflows/release.yml`](.githu
 
 ```bash
 # Use the next unreleased semantic version (do NOT reuse v1.0.0 / v1.0.1 / v1.1.0 / v1.2.0)
-git tag v1.2.1
-git push origin v1.2.1
+git tag v1.2.2
+git push origin v1.2.2
 ```
 
 ---
@@ -257,7 +257,7 @@ git push origin v1.2.1
 - **Application ID:** `com.nuvora.browser`
 - **Minimum Android Version:** Android 8.0 Oreo (`minSdk = 26`)
 - **Target / Compile SDK:** Android 15 (`targetSdk = 35`, `compileSdk = 35`)
-- **Version Synchronization:** `versionName` and `versionCode` (`major * 10000 + minor * 100 + patch`, e.g., `1.2.1` → `10201`) are read automatically from [`Cargo.toml`](Cargo.toml).
+- **Version Synchronization:** `versionName` and `versionCode` (`major * 10000 + minor * 100 + patch`, e.g., `1.2.2` → `10202`) are read automatically from [`Cargo.toml`](Cargo.toml).
 
 ### Mobile Architecture
 

@@ -49,6 +49,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   clear_on_exit: false,
   trackers_blocked: 0,
   onboarding_completed: true,
+  download_dir: '',
 };
 
 const INITIAL_STATE: BrowserState = {

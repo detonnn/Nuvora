@@ -31,6 +31,7 @@ export interface AppSettings {
   third_party_cookies_blocked_in_private?: boolean;
   trackers_blocked: number;
   onboarding_completed: boolean;
+  download_dir?: string;
 }
 
 export interface SuggestionItem {
@@ -93,12 +94,48 @@ export interface DownloadItem {
   url: string;
   file_name: string;
   mime_type: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'missing';
   bytes_downloaded?: number;
   bytes_total: number;
-  error?: string;
+  error?: string | null;
   created_at: number;
+  completed_at?: number | null;
   path?: string;
+  checksum?: string | null;
+  file_exists?: boolean;
+  can_open?: boolean;
+  can_show_in_folder?: boolean;
+  can_retry?: boolean;
+  requires_confirmation?: boolean;
+}
+
+export interface DownloadLocation {
+  path: string;
+  default_path: string;
+  using_default: boolean;
+  ok?: boolean;
+  error?: string;
+}
+
+export interface DownloadActionResult {
+  ok: boolean;
+  error?: string | null;
+}
+
+export type PulsePermissionStatus = 'granted' | 'not_requested' | 'denied' | 'blocked';
+
+export interface PulseSettings {
+  enabled: boolean;
+  news_enabled: boolean;
+  updates_enabled: boolean;
+  tips_enabled: boolean;
+  announcements_enabled: boolean;
+  frequency_hours: number;
+  quiet_hours_enabled: boolean;
+  quiet_start_minutes: number;
+  quiet_end_minutes: number;
+  daily_limit: number;
+  permission: PulsePermissionStatus;
 }
 
 export interface BrowserVersionInfo {
