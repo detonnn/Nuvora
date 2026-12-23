@@ -210,6 +210,7 @@ export type UiCommand =
   | { type: 'DevTools' }
   | { type: 'NewWindow' }
   | { type: 'Downloads' }
+  | { type: 'DownloadPopup'; action: 'anchor' | 'toggle' | 'close' | 'toast_pause' | 'toast_resume'; x?: number; y?: number; width?: number }
   | { type: 'ClearData' }
   | { type: 'Print' }
   | { type: 'Menu'; action: 'toggle' | 'close' | 'expand' | 'collapse' }

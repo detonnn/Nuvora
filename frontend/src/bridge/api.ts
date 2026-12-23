@@ -218,12 +218,46 @@ export const nuvoraApi = {
   },
 
   async openDownloadFile(id: number, confirmed = false): Promise<DownloadActionResult> {
-    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    if (isAndroid()) {
+      return await androidBrowser.openDownloadFile(id);
+    }
     return await desktopApiFetch('/api/downloads/open-file', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, confirm: confirmed }),
     }).then((r) => r.json());
+  },
+
+  async openDownloadWith(id: number): Promise<DownloadActionResult> {
+    if (!isAndroid()) return { ok: false, error: 'Only available on Android' };
+    return await androidBrowser.openDownloadWith(id);
+  },
+
+  async shareDownload(id: number): Promise<DownloadActionResult> {
+    if (!isAndroid()) return { ok: false, error: 'Only available on Android' };
+    return await androidBrowser.shareDownload(id);
+  },
+
+  async startDownloadDrag(id: number): Promise<DownloadActionResult> {
+    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    return await desktopApiFetch('/api/downloads/drag', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    }).then((r) => r.json());
+  },
+
+  async getDownloadIconBlobUrl(id: number): Promise<string | null> {
+    if (isAndroid() || !Number.isFinite(id) || id <= 0) return null;
+    try {
+      const resp = await desktopApiFetch(`/api/downloads/icon?id=${encodeURIComponent(String(id))}`);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) return null;
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
   },
 
   async showDownloadInFolder(id: number): Promise<DownloadActionResult> {
@@ -236,7 +270,9 @@ export const nuvoraApi = {
   },
 
   async removeDownloadFromHistory(id: number): Promise<DownloadActionResult> {
-    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    if (isAndroid()) {
+      return await androidBrowser.removeDownload(id);
+    }
     return await desktopApiFetch('/api/downloads/remove', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -254,7 +290,9 @@ export const nuvoraApi = {
   },
 
   async retryDownload(id: number): Promise<DownloadActionResult> {
-    if (isAndroid()) return { ok: false, error: 'Only available on desktop' };
+    if (isAndroid()) {
+      return await androidBrowser.retryDownload(id);
+    }
     return await desktopApiFetch('/api/downloads/retry', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

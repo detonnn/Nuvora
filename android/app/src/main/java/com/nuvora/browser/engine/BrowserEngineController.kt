@@ -1,11 +1,13 @@
 package com.nuvora.browser.engine
 
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
@@ -17,8 +19,11 @@ import android.os.Looper
 import android.os.Message
 import android.os.Parcel
 import android.os.SystemClock
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
@@ -30,9 +35,12 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import com.nuvora.browser.BuildConfig
 import com.nuvora.browser.core.AdblockEngine
+import com.nuvora.browser.core.AuthPopupPolicy
 import com.nuvora.browser.core.UrlPolicy
 import com.nuvora.browser.downloads.DownloadController
 import com.nuvora.browser.model.AppSettings
@@ -118,6 +126,11 @@ class BrowserEngineController(
     // HTML5 Fullscreen custom view state
     private var customFullscreenView: View? = null
     private var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null
+
+    // Controlled popup WebView state (at most one active popup dialog at a time)
+    private var activePopupDialog: Dialog? = null
+    private var activePopupWebView: WebView? = null
+    private var activePopupTitleView: TextView? = null
 
     init {
         applyCookiePolicy(settings)
@@ -252,6 +265,7 @@ class BrowserEngineController(
             return true
         }
         exitHtmlFullscreen()
+        dismissActivePopup()
         activeTab()?.webView?.onPause()
         activeTabId = tabId
         attachActiveTabWebViewIfNeeded(target, navigateInitial = target.webView == null)
@@ -268,6 +282,7 @@ class BrowserEngineController(
 
         if (activeTabId == tabId) {
             exitHtmlFullscreen()
+            dismissActivePopup()
         }
 
         val removed = tabs.removeAt(idx)
@@ -642,6 +657,7 @@ class BrowserEngineController(
         }
         persistSession()
         exitHtmlFullscreen()
+        dismissActivePopup()
         tabs.forEach { destroyTabWebView(it) }
         tabs.clear()
         mainHandler.removeCallbacksAndMessages(null)
@@ -863,6 +879,10 @@ class BrowserEngineController(
                 httpsUpgrade = settings.httpsUpgrade,
             )) {
                 is UrlPolicy.NavigationDecision.LoadWebUrl -> {
+                    if (request.hasGesture() && AuthPopupPolicy.requiresExternalBrowserForOAuth(decision.url)) {
+                        openInExternalAuthBrowser(decision.url)
+                        return true
+                    }
                     if (decision.wasModified) {
                         recordTrackerBlocked()
                         tab.url = decision.url
@@ -1057,48 +1077,24 @@ class BrowserEngineController(
             if (!isUserGesture || resultMsg == null) return false
             val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
 
-            val destroyed = AtomicBoolean(false)
-            val probeWebView = WebView(activityContext).apply {
-                settings.apply {
-                    javaScriptEnabled = false
-                    allowFileAccess = false
-                    allowContentAccess = false
+            dismissActivePopup()
+
+            val popupWv = createControlledPopupWebView(tab)
+            val popupDialog = buildPopupDialog(popupWv)
+            activePopupWebView = popupWv
+            activePopupDialog = popupDialog
+
+            popupDialog.setOnDismissListener {
+                destroyPopupWebView(popupWv)
+                if (activePopupWebView === popupWv) {
+                    activePopupWebView = null
+                    activePopupDialog = null
+                    activePopupTitleView = null
                 }
             }
-            val cleanupProbe = {
-                if (destroyed.compareAndSet(false, true)) {
-                    try {
-                        probeWebView.stopLoading()
-                        probeWebView.destroy()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-            mainHandler.postDelayed({ cleanupProbe() }, 3000L)
+            popupDialog.show()
 
-            probeWebView.webViewClient = object : WebViewClient() {
-                private fun handleCandidateUrl(popupUrl: String) {
-                    cleanupProbe()
-                    if (popupUrl.isNotBlank() && popupUrl != "about:blank") {
-                        if (settings.adblockEnabled && adblockEngine.shouldBlockPopup(popupUrl, tab.url)) {
-                            recordTrackerBlocked()
-                            emitState()
-                        } else {
-                            createTab(popupUrl, isPrivate = tab.isPrivate, select = true)
-                        }
-                    }
-                }
-
-                override fun shouldOverrideUrlLoading(v: WebView, req: WebResourceRequest): Boolean {
-                    handleCandidateUrl(req.url?.toString().orEmpty())
-                    return true
-                }
-
-                override fun onPageStarted(v: WebView, url: String?, favicon: Bitmap?) {
-                    handleCandidateUrl(url.orEmpty())
-                }
-            }
-            transport.webView = probeWebView
+            transport.webView = popupWv
             resultMsg.sendToTarget()
             return true
         }
@@ -1136,6 +1132,294 @@ class BrowserEngineController(
         customFullscreenView = null
         customFullscreenCallback = null
         onFullscreenChanged(false)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createControlledPopupWebView(openerTab: TabEntry): WebView {
+        val popupWv = WebView(activityContext).apply {
+            setBackgroundColor(Color.parseColor("#101115"))
+            isFocusable = true
+            isFocusableInTouchMode = true
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                @Suppress("DEPRECATION")
+                databaseEnabled = !openerTab.isPrivate
+                allowFileAccess = false
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                setSupportMultipleWindows(false)
+                javaScriptCanOpenWindowsAutomatically = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                cacheMode = if (openerTab.isPrivate) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+                @Suppress("DEPRECATION")
+                saveFormData = false
+                setGeolocationEnabled(false)
+                safeBrowsingEnabled = true
+            }
+        }
+        // SECURITY: Never attach @JavascriptInterface or privileged tokens to popup WebViews.
+        CookieManager.getInstance().setAcceptThirdPartyCookies(
+            popupWv,
+            settings.cookiesEnabled && !(openerTab.isPrivate && settings.thirdPartyCookiesBlockedInPrivate)
+        )
+
+        popupWv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val rawUrl = request.url?.toString().orEmpty()
+                if (rawUrl.isBlank()) return false
+                if (!request.isForMainFrame) {
+                    val scheme = request.url?.scheme?.lowercase().orEmpty()
+                    return scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data"
+                }
+                if (!AuthPopupPolicy.isSafePopupUrl(rawUrl)) {
+                    onToast("Blocked unsafe popup navigation.")
+                    return true
+                }
+                val blocked = settings.adblockEnabled &&
+                    rawUrl != "about:blank" &&
+                    adblockEngine.shouldBlockPopup(rawUrl, openerTab.url)
+                if (blocked) {
+                    recordTrackerBlocked()
+                    emitState()
+                    dismissActivePopup()
+                    return true
+                }
+                if (AuthPopupPolicy.requiresExternalBrowserForOAuth(rawUrl)) {
+                    dismissActivePopup()
+                    openInExternalAuthBrowser(rawUrl)
+                    return true
+                }
+                return when (val decision = UrlPolicy.evaluateNavigation(
+                    rawUrl = rawUrl,
+                    stripTracking = settings.stripTracking,
+                    httpsUpgrade = settings.httpsUpgrade,
+                )) {
+                    is UrlPolicy.NavigationDecision.LoadWebUrl -> {
+                        if (decision.wasModified) {
+                            recordTrackerBlocked()
+                            view.loadUrl(decision.url)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    is UrlPolicy.NavigationDecision.PromptExternalApp -> {
+                        if (request.hasGesture()) {
+                            promptExternalIntent(decision.scheme, decision.rawUri)
+                        }
+                        true
+                    }
+                    else -> true
+                }
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                if (!settings.adblockEnabled) return null
+                val reqUrl = request.url?.toString() ?: return null
+                if (request.isForMainFrame) return null
+                val resourceType = inferResourceType(request)
+                if (adblockEngine.shouldBlock(reqUrl, view.url ?: openerTab.url, isMainFrame = false, resourceType = resourceType)) {
+                    recordTrackerBlocked()
+                    return WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        204,
+                        "No Content",
+                        mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-store"),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return null
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: SslErrorHandler,
+                error: SslError,
+            ) {
+                handler.cancel()
+                onToast("Blocked insecure popup connection (invalid SSL certificate).")
+                dismissActivePopup()
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                dismissActivePopup()
+                return true
+            }
+        }
+
+        popupWv.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                val clean = title?.trim().orEmpty()
+                if (clean.isNotEmpty() && clean != "about:blank") {
+                    activePopupTitleView?.text = clean
+                }
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                dismissActivePopup()
+            }
+        }
+        return popupWv
+    }
+
+    private fun buildPopupDialog(popupWv: WebView): Dialog {
+        val density = activityContext.resources.displayMetrics.density
+        val padH = (14 * density).toInt()
+        val padV = (10 * density).toInt()
+
+        val root = LinearLayout(activityContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#16181E"))
+        }
+
+        val header = LinearLayout(activityContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1C1E24"))
+            setPadding(padH, padV, padH, padV)
+        }
+
+        val titleView = TextView(activityContext).apply {
+            text = "Secure sign-in"
+            setTextColor(Color.parseColor("#E4E6EB"))
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        activePopupTitleView = titleView
+
+        val closeBtn = TextView(activityContext).apply {
+            text = "Close"
+            setTextColor(Color.parseColor("#A5B4FC"))
+            textSize = 13f
+            setPadding((10 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
+            setOnClickListener { dismissActivePopup() }
+        }
+
+        header.addView(titleView)
+        header.addView(closeBtn)
+        root.addView(
+            header,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        root.addView(
+            popupWv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        return Dialog(activityContext).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(root)
+            setCancelable(true)
+            setCanceledOnTouchOutside(false)
+            window?.setLayout(
+                (activityContext.resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                (activityContext.resources.displayMetrics.heightPixels * 0.84f).toInt()
+            )
+            window?.setBackgroundDrawableResource(android.R.color.transparent)
+        }
+    }
+
+    private fun dismissActivePopup() {
+        val dialog = activePopupDialog
+        val wv = activePopupWebView
+        activePopupDialog = null
+        activePopupWebView = null
+        activePopupTitleView = null
+        try {
+            dialog?.dismiss()
+        } catch (_: Exception) {
+        }
+        if (wv != null) {
+            destroyPopupWebView(wv)
+        }
+    }
+
+    private fun destroyPopupWebView(wv: WebView) {
+        try {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.stopLoading()
+            wv.onPause()
+            wv.clearHistory()
+            wv.webChromeClient = null
+            wv.removeAllViews()
+            wv.destroy()
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Routes OAuth flows requiring an external user agent (such as Google sign-in)
+     * to Android Custom Tabs or an external system browser.
+     * Never targets Nuvora itself to prevent redirect loops.
+     */
+    private fun openInExternalAuthBrowser(rawUrl: String) {
+        if (!AuthPopupPolicy.isSafePopupUrl(rawUrl) || rawUrl.equals("about:blank", ignoreCase = true)) {
+            onToast("Blocked unsafe sign-in URL.")
+            return
+        }
+        val uri = try {
+            Uri.parse(rawUrl)
+        } catch (_: Exception) {
+            onToast("Invalid sign-in URL.")
+            return
+        }
+
+        val pm = activityContext.packageManager
+        val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        val candidates = try {
+            pm.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                .map { it.activityInfo.packageName }
+                .filter { pkg -> pkg != activityContext.packageName }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val targetPkg = candidates.firstOrNull { pkg ->
+            val ctIntent = Intent("android.support.customtabs.action.CustomTabsService").setPackage(pkg)
+            try {
+                pm.resolveService(ctIntent, 0) != null
+            } catch (_: Exception) {
+                false
+            }
+        } ?: candidates.firstOrNull()
+
+        if (targetPkg == null) {
+            onToast("No external browser is available to complete sign-in.")
+            return
+        }
+
+        val authIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            setPackage(targetPkg)
+            // Standard Custom Tabs session extra (falls back cleanly if browser ignores it).
+            putExtras(
+                Bundle().apply {
+                    putBinder("android.support.customtabs.extra.SESSION", null)
+                }
+            )
+            putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+        }
+        try {
+            activityContext.startActivity(authIntent)
+            onToast("Opening sign-in in your browser.")
+        } catch (_: Exception) {
+            onToast("Could not open external browser for sign-in.")
+        }
     }
 
     private fun handleWebViewLongPress(wv: WebView, openerTab: TabEntry): Boolean {

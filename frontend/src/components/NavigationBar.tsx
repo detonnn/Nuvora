@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import type { BrowserState } from '../types/browser';
 import { sendCommand } from '../bridge/ipc';
 import { AddressBar } from './AddressBar';
@@ -22,6 +22,27 @@ interface NavigationBarProps {
 export const NavigationBar: React.FC<NavigationBarProps> = ({ state }) => {
   const { settings } = state;
   const dragOrigin = useRef<{ x: number; y: number } | null>(null);
+  const dlBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const getDlAnchor = useCallback(() => {
+    const r = dlBtnRef.current?.getBoundingClientRect();
+    if (!r) return null;
+    return { x: Math.round(r.right), y: Math.round(r.bottom), width: Math.round(r.width) };
+  }, []);
+
+  const reportDlAnchor = useCallback(() => {
+    const anchor = getDlAnchor();
+    if (anchor && anchor.x > 0 && anchor.y > 0) {
+      sendCommand({ type: 'DownloadPopup', action: 'anchor', ...anchor });
+    }
+  }, [getDlAnchor]);
+
+  useEffect(() => {
+    reportDlAnchor();
+    const onResize = () => reportDlAnchor();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [reportDlAnchor, settings.show_home_button, settings.vertical_tabs, state.show_bookmarks_bar]);
 
   const handleBarMouseDown = (ev: React.MouseEvent) => {
     if (!settings.vertical_tabs || ev.button !== 0) return;
@@ -125,9 +146,29 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({ state }) => {
       />
 
       <button
+        ref={dlBtnRef}
         type="button"
         id="nv-download-btn"
-        onClick={() => sendCommand({ type: 'Downloads' })}
+        aria-haspopup="dialog"
+        aria-label={
+          hasActiveDownload
+            ? `Downloads, ${activeDownloads.length} active${downloadPct !== null ? `, ${downloadPct}%` : ''}`
+            : 'Downloads'
+        }
+        onKeyDown={(ev) => {
+          if (ev.key === 'Escape') {
+            sendCommand({ type: 'DownloadPopup', action: 'close' });
+          }
+        }}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          const anchor = getDlAnchor();
+          sendCommand({
+            type: 'DownloadPopup',
+            action: 'toggle',
+            ...(anchor || {}),
+          });
+        }}
         title={
           hasActiveDownload
             ? `Downloading${downloadPct !== null ? ` ${downloadPct}%` : ''} (Ctrl+J)`

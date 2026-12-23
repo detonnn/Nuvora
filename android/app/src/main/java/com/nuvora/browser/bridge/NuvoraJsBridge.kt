@@ -326,6 +326,64 @@ class NuvoraJsBridge(
                 JSONArray().apply { list.forEach { put(it.toJson()) } }
             }
 
+            "openDownloadFile" -> {
+                val id = payload.optLong("id", -1L)
+                require(id > 0L) { "Valid download id is required" }
+                val res = downloadController.openDownload(id)
+                if (res.isSuccess) {
+                    JSONObject().put("ok", true)
+                } else {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", res.exceptionOrNull()?.message ?: "Could not open file.")
+                }
+            }
+
+            "openDownloadWith" -> {
+                val id = payload.optLong("id", -1L)
+                require(id > 0L) { "Valid download id is required" }
+                val res = downloadController.openDownloadWith(id)
+                if (res.isSuccess) {
+                    JSONObject().put("ok", true)
+                } else {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", res.exceptionOrNull()?.message ?: "Could not open file.")
+                }
+            }
+
+            "shareDownload" -> {
+                val id = payload.optLong("id", -1L)
+                require(id > 0L) { "Valid download id is required" }
+                val res = downloadController.shareDownload(id)
+                if (res.isSuccess) {
+                    JSONObject().put("ok", true)
+                } else {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", res.exceptionOrNull()?.message ?: "Could not share file.")
+                }
+            }
+
+            "removeDownload" -> {
+                val id = payload.optLong("id", -1L)
+                require(id > 0L) { "Valid download id is required" }
+                JSONObject().put("ok", downloadController.removeDownloadFromHistory(id))
+            }
+
+            "retryDownload" -> {
+                val id = payload.optLong("id", -1L)
+                require(id > 0L) { "Valid download id is required" }
+                val res = downloadController.retryDownload(id)
+                if (res.isSuccess) {
+                    JSONObject().put("ok", true)
+                } else {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", res.exceptionOrNull()?.message ?: "Could not retry download.")
+                }
+            }
+
             "clearDownloads" -> {
                 downloadController.clearDownloadHistory()
                 JSONObject().put("ok", true)

@@ -164,11 +164,15 @@ data class DownloadRecord(
     val url: String,
     val fileName: String,
     val mimeType: String,
-    val status: String, // "pending" | "running" | "completed" | "failed"
+    val status: String, // "pending" | "running" | "completed" | "failed" | "missing"
     val bytesDownloaded: Long = 0L,
     val bytesTotal: Long = -1L,
     val errorReason: String? = null,
     val createdAt: Long,
+    val fileExists: Boolean? = null,
+    val canOpen: Boolean = false,
+    val canRetry: Boolean = false,
+    val requiresConfirmation: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -183,6 +187,13 @@ data class DownloadRecord(
             put("error", errorReason)
         }
         put("created_at", createdAt)
+        if (fileExists != null) {
+            put("file_exists", fileExists)
+        }
+        put("can_open", canOpen)
+        put("can_show_in_folder", false)
+        put("can_retry", canRetry)
+        put("requires_confirmation", requiresConfirmation)
     }
 }
 

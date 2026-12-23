@@ -13,6 +13,7 @@ import type {
   PulsePermissionStatus,
   PulseSettings,
 } from '../types/browser';
+import { FileTypeIcon } from './FileTypeIcon';
 import {
   BookmarkIcon,
   ClockIcon,
@@ -298,6 +299,45 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
     const res = await nuvoraApi.openDownloadFile(dl.id);
     showToast(res.ok ? 'Opened file' : res.error || 'Could not open file');
     void loadDownloads();
+  };
+
+  const handleOpenDownloadWith = async (dl: DownloadItem) => {
+    const res = await nuvoraApi.openDownloadWith(dl.id);
+    if (!res.ok) showToast(res.error || 'Could not open chooser');
+  };
+
+  const handleShareDownload = async (dl: DownloadItem) => {
+    const res = await nuvoraApi.shareDownload(dl.id);
+    if (!res.ok) showToast(res.error || 'Could not share file');
+  };
+
+  const beginDesktopDownloadDrag = (dl: DownloadItem, ev: React.MouseEvent) => {
+    if (mobile || ev.button !== 0) return;
+    if (dl.status !== 'completed' || !dl.file_exists) return;
+    if (ev.target instanceof Element && ev.target.closest('button, input, a')) return;
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    let fired = false;
+    const onMove = (me: MouseEvent) => {
+      if ((me.buttons & 1) === 0) {
+        window.removeEventListener('mousemove', onMove);
+        return;
+      }
+      if (!fired && Math.hypot(me.clientX - startX, me.clientY - startY) >= 5) {
+        fired = true;
+        window.removeEventListener('mousemove', onMove);
+        void nuvoraApi.startDownloadDrag(dl.id).then((res) => {
+          if (!res.ok) showToast(res.error || 'Could not drag file');
+        });
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   };
 
   const handleShowInFolder = async (dl: DownloadItem) => {
@@ -1625,20 +1665,38 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                             : 'text-[#a5b4fc]';
                         const actionBtn =
                           'px-2 py-1 rounded-md text-[11.5px] text-[#a7adbc] hover:text-[#e6e8ed] hover:bg-white/5 transition-colors disabled:opacity-40 disabled:pointer-events-none';
-                        const showActions = !mobile;
+                        const showActions = true;
+                        const fileTypeLabel = dl.mime_type && dl.mime_type !== 'application/octet-stream'
+                          ? dl.mime_type.split('/').pop()?.toUpperCase() || dl.mime_type
+                          : '';
 
                         return (
                           <div
                             key={dl.id}
+                            draggable={false}
+                            onMouseDown={(ev) => beginDesktopDownloadDrag(dl, ev)}
+                            title={
+                              !mobile && dl.status === 'completed' && dl.file_exists
+                                ? 'Drag to Desktop or Explorer to copy file'
+                                : undefined
+                            }
                             className="flex flex-col gap-2 px-4 py-3 border-b border-[#22252f] last:border-b-0 nv-dl-item"
                           >
                             <div className="flex items-start justify-between gap-3">
+                              <FileTypeIcon
+                                downloadId={dl.id}
+                                fileExists={dl.file_exists}
+                                fileName={dl.file_name}
+                                mimeType={dl.mime_type}
+                                size="md"
+                                className="mt-0.5"
+                              />
                               <div className="min-w-0 flex-1">
-                                {!mobile && dl.can_open ? (
+                                {dl.can_open ? (
                                   <button
                                     type="button"
                                     onClick={() => void handleOpenDownload(dl)}
-                                    className="text-left text-[13px] text-[#e6e8ed] hover:text-[#a5b4fc] hover:underline truncate max-w-full block"
+                                    className="text-left text-[13px] font-medium text-[#e6e8ed] hover:text-[#a5b4fc] hover:underline truncate max-w-full block"
                                     title={`Open ${dl.file_name}`}
                                   >
                                     {dl.file_name}
@@ -1650,6 +1708,7 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                                 )}
                                 <div className="text-[11.5px] text-[#7f8594] truncate mt-0.5">
                                   <span className={statusColor}>{statusText}</span>
+                                  {fileTypeLabel ? ` · ${fileTypeLabel}` : ''}
                                   {sizeText ? ` · ${sizeText}` : ''}
                                   {source ? ` · ${source}` : ''}
                                 </div>
@@ -1685,14 +1744,32 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                             )}
                             {showActions && (
                               <div className="flex items-center gap-1 flex-wrap -ml-2">
-                                {!mobile && dl.can_open && (
+                                {dl.can_open && (
                                   <button
                                     type="button"
                                     onClick={() => void handleOpenDownload(dl)}
                                     className={actionBtn}
                                   >
-                                    Open file
+                                    Open
                                   </button>
+                                )}
+                                {mobile && dl.can_open && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleOpenDownloadWith(dl)}
+                                      className={actionBtn}
+                                    >
+                                      Open with
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleShareDownload(dl)}
+                                      className={actionBtn}
+                                    >
+                                      Share
+                                    </button>
+                                  </>
                                 )}
                                 {!mobile && dl.can_show_in_folder && (
                                   <button
@@ -1703,15 +1780,13 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                                     Show in folder
                                   </button>
                                 )}
-                                {!mobile && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleCopyDownloadUrl(dl)}
-                                    className={actionBtn}
-                                  >
-                                    Copy URL
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyDownloadUrl(dl)}
+                                  className={actionBtn}
+                                >
+                                  Copy URL
+                                </button>
                                 {dl.can_retry && (
                                   <button
                                     type="button"
@@ -1721,15 +1796,13 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
                                     Retry
                                   </button>
                                 )}
-                                {!mobile && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleRemoveDownload(dl)}
-                                    className={actionBtn}
-                                  >
-                                    Remove from history
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRemoveDownload(dl)}
+                                  className={actionBtn}
+                                >
+                                  Remove from history
+                                </button>
                                 {!mobile && dl.file_exists && (
                                   <button
                                     type="button"

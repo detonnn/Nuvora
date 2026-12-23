@@ -29,6 +29,7 @@ pub enum UiCommand {
     DevTools,
     NewWindow,
     Downloads,
+    DownloadPopup { action: String, x: Option<i32>, y: Option<i32>, width: Option<i32> },
     ClearData,
     Print,
     Menu { action: String },
@@ -128,6 +129,15 @@ mod tests {
         assert_eq!(
             parse_ipc_message(r#"{"type":"Window","action":"max"}"#),
             Some(UiCommand::Window { action: "max".into() })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"type":"DownloadPopup","action":"toggle","x":920,"y":78,"width":30}"#),
+            Some(UiCommand::DownloadPopup {
+                action: "toggle".into(),
+                x: Some(920),
+                y: Some(78),
+                width: Some(30),
+            })
         );
     }
 

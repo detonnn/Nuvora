@@ -4,6 +4,7 @@ import './index.css';
 import { isAndroid } from './platform';
 import { BrowserWindow } from './components/BrowserWindow';
 import { ContextMenu } from './components/ContextMenu';
+import { DownloadPopup } from './components/DownloadPopup';
 import { NewTabPage } from './components/NewTabPage';
 import { OmniboxPopup } from './components/OmniboxPopup';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -32,6 +33,9 @@ function resolveSurface(): React.ReactNode {
   }
   if (surface === 'omnibox' || path === 'omnibox') {
     return <OmniboxPopup />;
+  }
+  if (surface === 'downloads-popup' || path === 'downloads-popup') {
+    return <DownloadPopup />;
   }
   if (path === 'settings' || surface === 'settings') {
     return <SettingsPanel initialSection="started" />;

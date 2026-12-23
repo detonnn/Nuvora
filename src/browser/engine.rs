@@ -7,8 +7,10 @@
 use crate::adblock::AdBlocker;
 use crate::browser::{omnibox, UserEvent};
 use crate::storage::Storage;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tao::event_loop::EventLoopProxy;
 use wry::WebView;
@@ -18,7 +20,8 @@ use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
     ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
     HistoryChangedEventHandler, Microsoft::Web::WebView2::Win32::*, NavigationStartingEventHandler,
-    StateChangedEventHandler, WebResourceRequestedEventHandler,
+    NewWindowRequestedEventHandler, StateChangedEventHandler, WebResourceRequestedEventHandler,
+    WindowCloseRequestedEventHandler,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{Interface, BOOL, HSTRING, PWSTR};
@@ -213,7 +216,347 @@ pub fn attach_accelerator_shortcuts(
 }
 
 #[cfg(target_os = "windows")]
-static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "windows")]
+static POPUP_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupDecision {
+    Deny,
+    ControlledPopup,
+    NewTab,
+}
+
+/// Returns true when a URL looks like a common OAuth / SSO authentication endpoint
+/// where preserving `window.opener` and `postMessage` is critical.
+pub fn is_oauth_like_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = u.path().to_ascii_lowercase();
+    if host == "accounts.google.com"
+        || host == "login.microsoftonline.com"
+        || host == "login.live.com"
+        || host == "appleid.apple.com"
+        || host == "github.com" && (path.starts_with("/login/oauth") || path.starts_with("/session"))
+        || host == "discord.com" && path.starts_with("/oauth2")
+        || host.ends_with(".auth0.com")
+        || host.ends_with(".firebaseapp.com") && path.starts_with("/__/auth")
+    {
+        return true;
+    }
+    path.contains("/oauth2/")
+        || path.contains("/oauth/")
+        || path.contains("/signin/oauth")
+        || path.contains("/__/auth/handler")
+}
+
+/// Classifies a WebView2 `NewWindowRequested` request into Deny, ControlledPopup, or NewTab.
+pub fn classify_popup_request(
+    uri: &str,
+    is_user_initiated: bool,
+    has_explicit_size: bool,
+    is_allowed_content: bool,
+    blocked_by_adblock: bool,
+) -> PopupDecision {
+    if !is_user_initiated {
+        return PopupDecision::Deny;
+    }
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return PopupDecision::ControlledPopup;
+    }
+    if !is_allowed_content || blocked_by_adblock {
+        return PopupDecision::Deny;
+    }
+    if has_explicit_size || is_oauth_like_url(trimmed) {
+        return PopupDecision::ControlledPopup;
+    }
+    PopupDecision::NewTab
+}
+
+/// Clamps requested popup dimensions to safe, readable window bounds.
+pub fn clamp_popup_size(requested_w: u32, requested_h: u32) -> (f64, f64) {
+    let w = if requested_w > 0 {
+        (requested_w as f64).clamp(400.0, 1280.0)
+    } else {
+        520.0
+    };
+    let h = if requested_h > 0 {
+        (requested_h as f64).clamp(460.0, 920.0)
+    } else {
+        680.0
+    };
+    (w, h)
+}
+
+#[cfg(target_os = "windows")]
+struct PendingPopupRequest {
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static PENDING_POPUPS: RefCell<HashMap<u64, PendingPopupRequest>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(target_os = "windows")]
+pub fn fulfill_pending_popup(req_id: u64, popup_webview: Option<&WebView>) {
+    let pending = PENDING_POPUPS.with(|map| map.borrow_mut().remove(&req_id));
+    let Some(req) = pending else { return };
+    unsafe {
+        if let Some(wv) = popup_webview {
+            let core = wv.webview();
+            let _ = req.args.SetNewWindow(&core);
+            let _ = req.args.SetHandled(true);
+        } else {
+            let _ = req.args.SetHandled(true);
+        }
+        let _ = req.deferral.Complete();
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn drain_pending_popups() {
+    let pending: Vec<PendingPopupRequest> =
+        PENDING_POPUPS.with(|map| map.borrow_mut().drain().map(|(_, v)| v).collect());
+    for req in pending {
+        unsafe {
+            let _ = req.args.SetHandled(true);
+            let _ = req.deferral.Complete();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn fulfill_pending_popup(_req_id: u64, _popup_webview: Option<&WebView>) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn drain_pending_popups() {}
+
+/// Attach close & adblock hooks to a controlled popup WebView.
+/// Intentionally does NOT attach trusted internal APIs, IPC credentials, or tokens.
+#[cfg(target_os = "windows")]
+pub fn attach_popup_hooks(
+    popup_id: u32,
+    webview: &WebView,
+    blocker: Arc<AdBlocker>,
+    adblock_enabled: Arc<AtomicBool>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    let core = webview.webview();
+    let env = webview.environment();
+    unsafe {
+        let p_close = proxy.clone();
+        let mut close_token = 0i64;
+        let _ = core.add_WindowCloseRequested(
+            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                let _ = p_close.send_event(UserEvent::ClosePopupWindow { popup_id });
+                Ok(())
+            })),
+            &mut close_token,
+        );
+
+        for pattern in ["http://*", "https://*", "ws://*", "wss://*"] {
+            let _ = core.AddWebResourceRequestedFilter(
+                &HSTRING::from(pattern),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
+        }
+        let p_block = proxy;
+        let mut req_token = 0i64;
+        let _ = core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |wv, args| {
+                if !adblock_enabled.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let (Some(wv), Some(args)) = (wv, args) else {
+                    return Ok(());
+                };
+                let Ok(req) = args.Request() else {
+                    return Ok(());
+                };
+                let mut uri_pw = PWSTR::null();
+                if req.Uri(&mut uri_pw).is_err() {
+                    return Ok(());
+                }
+                let req_url = take_pwstr(uri_pw);
+                if req_url.is_empty() || omnibox::is_internal(&req_url) {
+                    return Ok(());
+                }
+                let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                let _ = args.ResourceContext(&mut ctx);
+                let req_type = map_resource_context(ctx);
+                if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                    return Ok(());
+                }
+                let mut src_pw = PWSTR::null();
+                let source_url = if wv.Source(&mut src_pw).is_ok() {
+                    take_pwstr(src_pw)
+                } else {
+                    String::new()
+                };
+                let mut method_pw = PWSTR::null();
+                let method = if req.Method(&mut method_pw).is_ok() {
+                    take_pwstr(method_pw)
+                } else {
+                    String::new()
+                };
+                let src_ref = if source_url.is_empty() {
+                    req_url.as_str()
+                } else {
+                    source_url.as_str()
+                };
+                if blocker.should_block_with_method(&req_url, src_ref, req_type, &method) {
+                    if let Ok(resp) = env.CreateWebResourceResponse(
+                        None,
+                        403,
+                        &HSTRING::from("Blocked"),
+                        &HSTRING::from("Access-Control-Allow-Origin: *\r\nCache-Control: no-store"),
+                    ) {
+                        let _ = args.SetResponse(&resp);
+                        let _ = p_block.send_event(UserEvent::TrackerBlocked);
+                    }
+                }
+                Ok(())
+            })),
+            &mut req_token,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn attach_popup_hooks(
+    _popup_id: u32,
+    _webview: &WebView,
+    _blocker: Arc<AdBlocker>,
+    _adblock_enabled: Arc<AtomicBool>,
+    _proxy: EventLoopProxy<UserEvent>,
+) {
+}
+
+#[cfg(target_os = "windows")]
+pub fn attach_new_window_handler(
+    tab_id: u32,
+    private: bool,
+    webview: &WebView,
+    blocker: Arc<AdBlocker>,
+    adblock_enabled: Arc<AtomicBool>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    let core = webview.webview();
+    unsafe {
+        let mut token = 0i64;
+        let _ = core.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |wv, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri_pw = PWSTR::null();
+                let uri = if args.Uri(&mut uri_pw).is_ok() {
+                    take_pwstr(uri_pw)
+                } else {
+                    String::new()
+                };
+                let mut user_initiated = BOOL(0);
+                let _ = args.IsUserInitiated(&mut user_initiated);
+
+                let mut has_size = false;
+                let mut req_w = 0u32;
+                let mut req_h = 0u32;
+                if let Ok(features) = args.WindowFeatures() {
+                    let mut hs = BOOL(0);
+                    if features.HasSize(&mut hs).is_ok() && hs.as_bool() {
+                        has_size = true;
+                        let _ = features.Width(&mut req_w);
+                        let _ = features.Height(&mut req_h);
+                    }
+                }
+
+                let opener_url = wv
+                    .as_ref()
+                    .and_then(|w| {
+                        let mut src_pw = PWSTR::null();
+                        w.Source(&mut src_pw).ok().map(|_| take_pwstr(src_pw))
+                    })
+                    .unwrap_or_default();
+
+                let is_allowed = super::is_allowed_content_navigation(&uri);
+                let blocked_by_adblock = adblock_enabled.load(Ordering::Relaxed)
+                    && !uri.is_empty()
+                    && !uri.eq_ignore_ascii_case("about:blank")
+                    && blocker.should_block_popup(&uri, &opener_url);
+
+                match classify_popup_request(
+                    &uri,
+                    user_initiated.as_bool(),
+                    has_size,
+                    is_allowed,
+                    blocked_by_adblock,
+                ) {
+                    PopupDecision::Deny => {
+                        if blocked_by_adblock {
+                            let _ = proxy.send_event(UserEvent::TrackerBlocked);
+                        }
+                        let _ = args.SetHandled(true);
+                    }
+                    PopupDecision::NewTab => {
+                        let _ = args.SetHandled(true);
+                        let _ = proxy.send_event(UserEvent::OpenPopupTab {
+                            opener_id: tab_id,
+                            url: uri,
+                            private,
+                            trusted: false,
+                        });
+                    }
+                    PopupDecision::ControlledPopup => {
+                        if let Ok(deferral) = args.GetDeferral() {
+                            let req_id = POPUP_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+                            let (width, height) = clamp_popup_size(req_w, req_h);
+                            PENDING_POPUPS.with(|map| {
+                                map.borrow_mut().insert(
+                                    req_id,
+                                    PendingPopupRequest {
+                                        args: args.clone(),
+                                        deferral,
+                                    },
+                                );
+                            });
+                            let _ = proxy.send_event(UserEvent::CreatePopupWindow {
+                                req_id,
+                                opener_id: tab_id,
+                                url: uri,
+                                private,
+                                width,
+                                height,
+                            });
+                        } else {
+                            let _ = args.SetHandled(true);
+                        }
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn attach_new_window_handler(
+    _tab_id: u32,
+    _private: bool,
+    _webview: &WebView,
+    _blocker: Arc<AdBlocker>,
+    _adblock_enabled: Arc<AtomicBool>,
+    _proxy: EventLoopProxy<UserEvent>,
+) {
+}
 
 #[cfg(target_os = "windows")]
 fn emit_download_update(
@@ -753,5 +1096,59 @@ mod tests {
         assert_eq!(map_win32_shortcut(0x56, true, false, false, false, false), None);
         assert_eq!(map_win32_shortcut(0x46, true, false, false, false, false), None);
         assert_eq!(map_win32_shortcut(0x44, true, false, true, false, false), None);
+    }
+
+    #[test]
+    fn classifies_oauth_and_popup_requests_safely() {
+        // Non-user-initiated popups are always denied
+        assert_eq!(
+            classify_popup_request("https://accounts.google.com/o/oauth2/v2/auth", false, true, true, false),
+            PopupDecision::Deny
+        );
+        // Google OAuth with user gesture opens controlled popup preserving window.opener
+        assert_eq!(
+            classify_popup_request("https://accounts.google.com/o/oauth2/v2/auth?client_id=1", true, false, true, false),
+            PopupDecision::ControlledPopup
+        );
+        // Empty / about:blank window.open() with user gesture opens controlled popup
+        assert_eq!(
+            classify_popup_request("", true, true, false, false),
+            PopupDecision::ControlledPopup
+        );
+        assert_eq!(
+            classify_popup_request("about:blank", true, false, false, false),
+            PopupDecision::ControlledPopup
+        );
+        // Explicit size window.open() opens controlled popup
+        assert_eq!(
+            classify_popup_request("https://example.com/auth", true, true, true, false),
+            PopupDecision::ControlledPopup
+        );
+        // Standard target="_blank" link opens in a new tab
+        assert_eq!(
+            classify_popup_request("https://example.com/article", true, false, true, false),
+            PopupDecision::NewTab
+        );
+        // Disallowed/privileged or adblocked URLs are denied
+        assert_eq!(
+            classify_popup_request("http://brows.internal/settings", true, true, false, false),
+            PopupDecision::Deny
+        );
+        assert_eq!(
+            classify_popup_request("javascript:alert(1)", true, true, false, false),
+            PopupDecision::Deny
+        );
+        assert_eq!(
+            classify_popup_request("https://ads.example/pop", true, true, true, true),
+            PopupDecision::Deny
+        );
+    }
+
+    #[test]
+    fn clamps_popup_dimensions_to_usable_bounds() {
+        assert_eq!(clamp_popup_size(0, 0), (520.0, 680.0));
+        assert_eq!(clamp_popup_size(100, 100), (400.0, 460.0));
+        assert_eq!(clamp_popup_size(5000, 5000), (1280.0, 920.0));
+        assert_eq!(clamp_popup_size(500, 640), (500.0, 640.0));
     }
 }

@@ -52,6 +52,11 @@ export type AndroidBridgeAction =
   | 'requestDefaultBrowser'
   | 'requestDownload'
   | 'getDownloads'
+  | 'openDownloadFile'
+  | 'openDownloadWith'
+  | 'shareDownload'
+  | 'removeDownload'
+  | 'retryDownload'
   | 'clearDownloads'
   | 'shareCurrentPage'
   | 'getBrowserVersion'
@@ -285,6 +290,16 @@ export const androidBrowser = {
   requestDefaultBrowser: () => invokeAndroidBridge<{ ok: boolean }>('requestDefaultBrowser'),
   requestDownload: (url: string) => invokeAndroidBridge<DownloadItem>('requestDownload', { url }),
   getDownloads: () => invokeAndroidBridge<DownloadItem[]>('getDownloads'),
+  openDownloadFile: (id: number) =>
+    invokeAndroidBridge<{ ok: boolean; error?: string }>('openDownloadFile', { id }),
+  openDownloadWith: (id: number) =>
+    invokeAndroidBridge<{ ok: boolean; error?: string }>('openDownloadWith', { id }),
+  shareDownload: (id: number) =>
+    invokeAndroidBridge<{ ok: boolean; error?: string }>('shareDownload', { id }),
+  removeDownload: (id: number) =>
+    invokeAndroidBridge<{ ok: boolean }>('removeDownload', { id }),
+  retryDownload: (id: number) =>
+    invokeAndroidBridge<{ ok: boolean; error?: string }>('retryDownload', { id }),
   clearDownloads: () => invokeAndroidBridge<{ ok: boolean }>('clearDownloads'),
   shareCurrentPage: () => invokeAndroidBridge<{ ok: boolean }>('shareCurrentPage'),
   getBrowserVersion: () => invokeAndroidBridge<BrowserVersionInfo>('getBrowserVersion'),

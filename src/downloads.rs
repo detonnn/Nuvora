@@ -213,6 +213,262 @@ pub fn delete_file(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| format!("Could not delete file: {e}"))
 }
 
+/// Validates that a download record is safe and eligible for native OS drag-and-drop.
+/// Only completed, absolute, existing regular files are permitted.
+pub fn validate_draggable_download(status: &str, path: &Path) -> Result<PathBuf, String> {
+    if status != "completed" {
+        return Err("Only completed downloads can be dragged.".to_string());
+    }
+    validate_absolute(path)?;
+    if !path.is_file() {
+        return Err("File no longer exists at its saved location.".to_string());
+    }
+    Ok(path.to_path_buf())
+}
+
+static DRAG_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct DragGuard;
+
+impl DragGuard {
+    fn try_acquire() -> Option<Self> {
+        DRAG_IN_PROGRESS
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DragGuard {
+    fn drop(&mut self) {
+        DRAG_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod ole_drag {
+    use windows::core as windows_core;
+    use windows::Win32::System::Ole::IDropSource;
+
+    #[windows_core::implement(IDropSource)]
+    pub struct CopyOnlyDropSource;
+
+    impl windows::Win32::System::Ole::IDropSource_Impl for CopyOnlyDropSource_Impl {
+        fn QueryContinueDrag(
+            &self,
+            fescapepressed: windows_core::BOOL,
+            grfkeystate: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS,
+        ) -> windows_core::HRESULT {
+            use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK};
+            use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+
+            if fescapepressed.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if (grfkeystate & MK_LBUTTON) == MODIFIERKEYS_FLAGS(0) {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+
+        fn GiveFeedback(
+            &self,
+            _dweffect: windows::Win32::System::Ole::DROPEFFECT,
+        ) -> windows_core::HRESULT {
+            windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+}
+
+/// Initiates a real native Windows OLE drag-and-drop operation (`IDataObject` with `CF_HDROP`
+/// supplied by the Windows Shell for full Unicode + space support) using `DROPEFFECT_COPY` so
+/// the source file is always preserved. Must be invoked on the main STA UI thread.
+#[cfg(target_os = "windows")]
+pub fn start_file_drag(path: &Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{
+        DoDragDrop, IDropSource, OleInitialize, OleUninitialize, DROPEFFECT, DROPEFFECT_COPY,
+    };
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+
+    validate_absolute(path)?;
+    if !path.is_file() {
+        return Err("File no longer exists at its saved location.".to_string());
+    }
+    let Some(_guard) = DragGuard::try_acquire() else {
+        return Err("Another drag operation is already in progress.".to_string());
+    };
+
+    unsafe {
+        let should_uninit = OleInitialize(None).is_ok();
+        let res = (|| -> Result<(), String> {
+            let parsing_name = HSTRING::from(path.to_string_lossy().as_ref());
+            let item: IShellItem = SHCreateItemFromParsingName(&parsing_name, None)
+                .map_err(|e| format!("Could not resolve file for drag-and-drop: {e}"))?;
+            let data_obj: IDataObject = item
+                .BindToHandler(None, &BHID_DataObject)
+                .map_err(|e| format!("Could not create drag data object: {e}"))?;
+            let drop_source: IDropSource = ole_drag::CopyOnlyDropSource.into();
+            let mut effect = DROPEFFECT(0);
+            // Copy-only: never allow a target app to move or delete the downloaded file.
+            let hr = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
+            if hr.0 < 0 {
+                Err(format!("Drag operation failed (0x{:08x}).", hr.0 as u32))
+            } else {
+                Ok(())
+            }
+        })();
+        if should_uninit {
+            OleUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_file_drag(path: &Path) -> Result<(), String> {
+    validate_absolute(path)?;
+    if !path.is_file() {
+        return Err("File no longer exists at its saved location.".to_string());
+    }
+    Err("Native drag-and-drop is only supported on Windows.".to_string())
+}
+
+/// Encodes raw top-down 32-bit BGRA pixels into a self-contained BMP byte buffer.
+/// Fixes legacy all-zero alpha channels so icons never render invisible.
+pub fn encode_bgra_bmp(width: i32, height: i32, bgra: &mut [u8]) -> Option<Vec<u8>> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if bgra.len() != expected {
+        return None;
+    }
+    let any_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    if !any_alpha {
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    let file_size = 54u32.checked_add(expected as u32)?;
+    let mut out = Vec::with_capacity(file_size as usize);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes, negative height = top-down)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&(-height).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(expected as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(bgra);
+    Some(out)
+}
+
+/// Extracts the actual native Windows Shell thumbnail (for images, PDFs, videos) or
+/// associated/embedded application icon (for EXEs, MSIs, documents, archives, etc.)
+/// for a validated local downloaded file. Returns 32-bit BGRA BMP bytes.
+#[cfg(target_os = "windows")]
+pub fn extract_file_visual_bmp(path: &Path, size: i32) -> Option<Vec<u8>> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
+    };
+
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let clamped = size.clamp(16, 128);
+    unsafe {
+        let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = co_hr.is_ok();
+        let result = (|| -> Option<Vec<u8>> {
+            let parsing_name = HSTRING::from(path.to_string_lossy().as_ref());
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(&parsing_name, None).ok()?;
+            let hbmp = factory
+                .GetImage(SIZE { cx: clamped, cy: clamped }, SIIGBF_RESIZETOFIT)
+                .ok()?;
+
+            let out = (|| -> Option<Vec<u8>> {
+                let mut bm = BITMAP::default();
+                let got = GetObjectW(
+                    HGDIOBJ(hbmp.0),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some(&mut bm as *mut _ as *mut _),
+                );
+                if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+                    return None;
+                }
+                let width = bm.bmWidth;
+                let height = bm.bmHeight.abs();
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width,
+                        biHeight: -height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+                let mut pixels = vec![0u8; byte_len];
+                let hdc = GetDC(None);
+                let lines = GetDIBits(
+                    hdc,
+                    hbmp,
+                    0,
+                    height as u32,
+                    Some(pixels.as_mut_ptr() as *mut _),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                let _ = ReleaseDC(None, hdc);
+                if lines == 0 {
+                    return None;
+                }
+                encode_bgra_bmp(width, height, &mut pixels)
+            })();
+
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            out
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn extract_file_visual_bmp(_path: &Path, _size: i32) -> Option<Vec<u8>> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +589,45 @@ mod tests {
             PathBuf::from("C:\\Custom\\Downloads")
         );
         assert!(resolve_downloads_dir("").ends_with("Downloads"));
+    }
+
+    #[test]
+    fn validates_draggable_downloads_including_unicode_and_spaces() {
+        let dir = temp_dir("drag");
+        let file = dir.join("résumé report (final).pdf");
+        std::fs::write(&file, b"pdf").unwrap();
+
+        assert!(validate_draggable_download("completed", &file).is_ok());
+        assert!(validate_draggable_download("running", &file).is_err());
+        assert!(validate_draggable_download("pending", &file).is_err());
+        assert!(validate_draggable_download("failed", &file).is_err());
+        assert!(validate_draggable_download("cancelled", &file).is_err());
+        assert!(validate_draggable_download("completed", &dir).is_err());
+        assert!(validate_draggable_download("completed", &dir.join("missing.pdf")).is_err());
+        assert!(validate_draggable_download("completed", Path::new("relative.pdf")).is_err());
+
+        // Guard prevents concurrent duplicate drag operations and releases on drop.
+        let first = DragGuard::try_acquire();
+        assert!(first.is_some());
+        assert!(DragGuard::try_acquire().is_none());
+        drop(first);
+        assert!(DragGuard::try_acquire().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encodes_bgra_bmp_and_repairs_missing_alpha() {
+        let mut pixels = vec![0x10u8, 0x20, 0x30, 0x00, 0x40, 0x50, 0x60, 0x00];
+        let bmp = encode_bgra_bmp(2, 1, &mut pixels).expect("valid bmp");
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(bmp.len(), 54 + 8);
+        // All-zero alpha should be promoted to opaque 255.
+        assert_eq!(bmp[54 + 3], 255);
+        assert_eq!(bmp[54 + 7], 255);
+        // Bad dimensions / buffer length rejected.
+        let mut bad = vec![0u8; 4];
+        assert!(encode_bgra_bmp(2, 1, &mut bad).is_none());
+        assert!(encode_bgra_bmp(0, 1, &mut bad).is_none());
     }
 }

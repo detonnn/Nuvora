@@ -30,7 +30,7 @@ use tabs::Tab;
 use tao::{
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
     event::{ElementState, Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
     keyboard::KeyCode,
     platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
     window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
@@ -58,6 +58,9 @@ pub enum UserEvent {
     LiveSuggestionsReady(String),
     Navigate(u32, String),
     OpenPopupTab { opener_id: u32, url: String, private: bool, trusted: bool },
+    CreatePopupWindow { req_id: u64, opener_id: u32, url: String, private: bool, width: f64, height: f64 },
+    ClosePopupWindow { popup_id: u32 },
+    PopupTitle { popup_id: u32, title: String },
     OpenExternalTab { replace_id: u32, url: String, private: bool },
     CosmeticDomScan { id: u32, url: String, classes: Vec<String>, ids: Vec<String> },
     TrackerBlocked,
@@ -78,7 +81,9 @@ pub enum UserEvent {
         error: String,
     },
     DownloadsChanged,
+    HideDownloadToastIfMatch(u64),
     RetryDownload { id: i64 },
+    StartDownloadDrag { id: i64 },
     PruneRetryContexts,
     SettingsChanged,
     Exit,
@@ -110,6 +115,7 @@ const TRUSTED_INTERNAL_PATHS: &[&str] = &[
     "/history",
     "/bookmarks",
     "/downloads",
+    "/downloads-popup",
     "/chrome",
     "/vtabs",
     "/menu",
@@ -524,6 +530,29 @@ struct RetryContext {
     _webview: WebView,
 }
 
+struct PopupWindow {
+    id: u32,
+    window: Window,
+    _webview: WebView,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadPopupMode {
+    Hidden,
+    Click,
+    Toast,
+}
+
+impl DownloadPopupMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            DownloadPopupMode::Hidden => "hidden",
+            DownloadPopupMode::Click => "click",
+            DownloadPopupMode::Toast => "toast",
+        }
+    }
+}
+
 struct Browser {
     window: Window,
     chrome: WebView,
@@ -539,6 +568,16 @@ struct Browser {
     omni_anchor: (f64, f64, f64),
     omni_items: Vec<SuggestionItem>,
     omni_selected: i32,
+    dl_win: Window,
+    dl_wv: WebView,
+    dl_mode: DownloadPopupMode,
+    dl_anchor: (f64, f64),
+    dl_anchor_set: bool,
+    dl_gen: u64,
+    dl_opened_at: Instant,
+    dl_closed_at: Instant,
+    dl_dragging: bool,
+    dl_toast_ids: Vec<i64>,
     suggest_cache: Arc<SuggestCache>,
     ipc_secret: String,
     api_auth: Arc<ApiAuth>,
@@ -546,6 +585,8 @@ struct Browser {
     proxy: EventLoopProxy<UserEvent>,
     tabs: Vec<Tab>,
     retired_tabs: Vec<Tab>,
+    popups: Vec<PopupWindow>,
+    next_popup_id: u32,
     preclosed_tab: Option<u32>,
     closed_tabs: Vec<String>,
     active: usize,
@@ -612,6 +653,26 @@ fn set_noactivate_popup_visible(win: &Window, visible: bool) {
     }
     #[cfg(not(target_os = "windows"))]
     win.set_visible(visible);
+}
+
+fn set_popup_activatable(win: &Window, activatable: bool) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        let hwnd = HWND(win.hwnd() as _);
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = if activatable {
+            (cur & !(WS_EX_NOACTIVATE.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize)
+        } else {
+            cur | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize)
+        };
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (win, activatable);
 }
 
 #[derive(Deserialize)]
@@ -1001,6 +1062,43 @@ fn build_trusted_ui_protocol_response(
             }
             json_resp(json!({"ok": removed, "error": if removed { serde_json::Value::Null } else { json!("Download not found.") }}))
         }
+        ("GET", "/api/downloads/icon") => {
+            let id = req
+                .uri()
+                .query()
+                .and_then(|q| {
+                    q.split('&').find_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        (k == "id").then(|| v.parse::<i64>().ok()).flatten()
+                    })
+                })
+                .filter(|id| *id > 0);
+            let Some(id) = id else {
+                return api_error_response(wry::http::StatusCode::BAD_REQUEST, "Invalid download id.");
+            };
+            let record = storage.lock().ok().and_then(|g| g.get_download(id));
+            let Some(record) = record else {
+                return api_error_response(wry::http::StatusCode::NOT_FOUND, "Download not found.");
+            };
+            if matches!(record.status.as_str(), "running" | "pending") || record.path.trim().is_empty() {
+                return api_error_response(wry::http::StatusCode::NOT_FOUND, "File icon unavailable.");
+            }
+            let path = Path::new(&record.path);
+            let Some(bmp) = downloads::extract_file_visual_bmp(path, 64) else {
+                return api_error_response(wry::http::StatusCode::NOT_FOUND, "Could not extract file icon.");
+            };
+            let mut builder = wry::http::Response::builder()
+                .status(200)
+                .header("Content-Type", "image/bmp")
+                .header("Cache-Control", "private, max-age=300")
+                .header("X-Content-Type-Options", "nosniff");
+            if let Some(origin) = cors_origin.as_deref() {
+                builder = builder
+                    .header("Access-Control-Allow-Origin", origin)
+                    .header("Vary", "Origin");
+            }
+            builder.body(Cow::Owned(bmp)).unwrap()
+        }
         ("POST", "/api/downloads/open-file") => {
             let Some((id, confirmed)) = parse_download_request(req.body()) else {
                 return json_resp(json!({"ok": false, "error": "Invalid download id."}));
@@ -1027,6 +1125,28 @@ fn build_trusted_ui_protocol_response(
                 Ok(()) => json_resp(json!({"ok": true})),
                 Err(error) => json_resp(json!({"ok": false, "error": error})),
             }
+        }
+        ("POST", "/api/downloads/drag") => {
+            let Some(id) = parse_download_id(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid download id."}));
+            };
+            let record = storage.lock().ok().and_then(|g| g.get_download(id));
+            let Some(record) = record else {
+                return json_resp(json!({"ok": false, "error": "Download not found."}));
+            };
+            if let Err(error) = downloads::validate_draggable_download(&record.status, Path::new(&record.path)) {
+                if record.status == "completed" && !Path::new(&record.path).is_file() {
+                    if let Ok(g) = storage.lock() {
+                        g.mark_download_missing(id);
+                    }
+                    let _ = proxy.send_event(UserEvent::DownloadsChanged);
+                }
+                return json_resp(json!({"ok": false, "error": error}));
+            }
+            if proxy.send_event(UserEvent::StartDownloadDrag { id }).is_err() {
+                return json_resp(json!({"ok": false, "error": "Could not start drag operation."}));
+            }
+            json_resp(json!({"ok": true}))
         }
         ("POST", "/api/downloads/show-in-folder") => {
             let Some(id) = parse_download_id(req.body()) else {
@@ -1282,6 +1402,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build(&event_loop)?;
     configure_noactivate_popup(&omni_win);
 
+    let dl_win = WindowBuilder::new()
+        .with_title("Nuvora Downloads")
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_visible(false)
+        .with_focused(false)
+        .with_skip_taskbar(true)
+        .with_undecorated_shadow(true)
+        .with_owner_window(window.hwnd())
+        .with_inner_size(LogicalSize::new(340.0, 260.0))
+        .build(&event_loop)?;
+    configure_noactivate_popup(&dl_win);
+
     let p_chrome = proxy.clone();
     let st_chrome = Arc::clone(&storage);
     let sc_chrome = Arc::clone(&suggest_cache);
@@ -1365,6 +1498,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(&omni_win)?;
 
+    let p_dl = proxy.clone();
+    let st_dl = Arc::clone(&storage);
+    let sc_dl = Arc::clone(&suggest_cache);
+    let pr_dl = EventSink::from_proxy(proxy.clone());
+    let auth_dl = Arc::clone(&api_auth);
+    let nav_dl = Arc::clone(&api_auth);
+    let dl_wv = WebViewBuilder::new()
+        .with_background_color(DARK_BG)
+        .with_initialization_script(&ui_token_script)
+        .with_custom_protocol("brows".into(), move |_id, req| {
+            build_trusted_ui_protocol_response(req, &st_dl, &sc_dl, &pr_dl, &auth_dl)
+        })
+        .with_navigation_handler(move |url| is_allowed_ui_surface_navigation(&url, &nav_dl))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_url(&ui_surface_url("downloads-popup"))
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let _ = p_dl.send_event(UserEvent::Ipc(req.body().clone()));
+        })
+        .build(&dl_win)?;
+
     engine::attach_accelerator_shortcuts(&chrome, proxy.clone(), true);
     engine::attach_accelerator_shortcuts(&vtabs, proxy.clone(), true);
     engine::attach_accelerator_shortcuts(&menu_wv, proxy.clone(), true);
@@ -1384,6 +1537,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         omni_anchor: (120.0, 74.0, 520.0),
         omni_items: Vec::new(),
         omni_selected: 0,
+        dl_win,
+        dl_wv,
+        dl_mode: DownloadPopupMode::Hidden,
+        dl_anchor: (0.0, 0.0),
+        dl_anchor_set: false,
+        dl_gen: 0,
+        dl_opened_at: Instant::now(),
+        dl_closed_at: Instant::now() - Duration::from_secs(10),
+        dl_dragging: false,
+        dl_toast_ids: Vec::new(),
         suggest_cache,
         ipc_secret,
         api_auth,
@@ -1391,6 +1554,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         proxy,
         tabs: Vec::new(),
         retired_tabs: Vec::new(),
+        popups: Vec::new(),
+        next_popup_id: 1,
         preclosed_tab: None,
         closed_tabs: Vec::new(),
         active: 0,
@@ -1456,8 +1621,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let main_id = b.window.id();
     let menu_id = b.menu_win.id();
+    let dl_id = b.dl_win.id();
 
-    event_loop.run(move |event, _, cf| {
+    event_loop.run(move |event, elwt, cf| {
         *cf = ControlFlow::Wait;
         match event {
             Event::WindowEvent { window_id, event, .. } if window_id == main_id => match event {
@@ -1468,12 +1634,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 WindowEvent::Resized(_) => {
                     b.hide_menu();
                     b.hide_omnibox();
+                    b.hide_download_popup();
                     b.layout();
                     b.sync_ui();
                 }
                 WindowEvent::Moved(_) => {
                     b.hide_menu();
                     b.hide_omnibox();
+                    b.hide_download_popup();
                 }
                 WindowEvent::Focused(false) => {
                     b.hide_omnibox();
@@ -1492,10 +1660,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => {}
             },
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. }
+                if b.popups.iter().any(|p| p.window.id() == window_id) =>
+            {
+                b.close_popup_by_window_id(window_id);
+            }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } if window_id == menu_id => {
                 if b.menu_opened_at.elapsed() >= Duration::from_millis(280) {
                     b.hide_menu();
                 }
+            }
+            Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } if window_id == dl_id => {
+                if !b.dl_dragging
+                    && b.dl_mode == DownloadPopupMode::Click
+                    && b.dl_opened_at.elapsed() >= Duration::from_millis(280)
+                {
+                    b.hide_download_popup();
+                }
+            }
+            Event::UserEvent(UserEvent::CreatePopupWindow { req_id, opener_id, url, private, width, height }) => {
+                b.create_popup_window(elwt, req_id, opener_id, &url, private, width, height);
             }
             Event::UserEvent(UserEvent::Exit) => {
                 b.hide_menu();
@@ -1580,6 +1764,8 @@ impl Browser {
     }
 
     fn on_exit(&mut self) {
+        engine::drain_pending_popups();
+        self.popups.clear();
         self.flush_blocked_counter();
         let urls: Vec<String> = self
             .tabs
@@ -1739,6 +1925,105 @@ impl Browser {
         }
     }
 
+    fn hide_download_popup(&mut self) {
+        if self.dl_mode != DownloadPopupMode::Hidden {
+            self.dl_mode = DownloadPopupMode::Hidden;
+            self.dl_closed_at = Instant::now();
+            self.dl_toast_ids.clear();
+            self.dl_gen += 1;
+            set_noactivate_popup_visible(&self.dl_win, false);
+        }
+    }
+
+    fn render_download_popup(&mut self, mode: DownloadPopupMode) {
+        let downloads: Vec<_> = self
+            .storage
+            .lock()
+            .map(|g| {
+                g.reconcile_download_files();
+                g.list_downloads().iter().map(download_to_json).collect()
+            })
+            .unwrap_or_default();
+
+        let item_count = match mode {
+            DownloadPopupMode::Toast => self.dl_toast_ids.len().clamp(1, 3),
+            DownloadPopupMode::Click => downloads.len().clamp(1, 6),
+            DownloadPopupMode::Hidden => 0,
+        };
+        let (win_w, _) = logical_size(&self.window);
+        let pop_w: f64 = (if mode == DownloadPopupMode::Toast { 348.0_f64 } else { 360.0_f64 })
+            .min((win_w - 16.0).max(260.0));
+        let pop_h = match mode {
+            DownloadPopupMode::Toast => (item_count as f64 * 64.0 + 14.0).clamp(74.0, 210.0),
+            DownloadPopupMode::Click => (item_count as f64 * 62.0 + 96.0).clamp(186.0, 470.0),
+            DownloadPopupMode::Hidden => 0.0,
+        };
+
+        let scale = self.window.scale_factor();
+        let pos = self.window.inner_position().unwrap_or(PhysicalPosition::new(100, 100));
+        let right_inset = if self.settings.vertical_tabs { 172.0 } else { 78.0 };
+        let (ax, ay) = if self.dl_anchor_set && self.dl_anchor.0 > 0.0 && self.dl_anchor.0 <= win_w {
+            self.dl_anchor
+        } else {
+            ((win_w - right_inset).max(pop_w + 8.0), self.top_height())
+        };
+        // Right-align the popup/notification directly under the download toolbar button.
+        let clamped_x = (ax - pop_w).clamp(8.0, (win_w - pop_w - 8.0).max(8.0));
+        let lx = (pos.x as f64 / scale) + clamped_x;
+        let ly = (pos.y as f64 / scale) + ay.max(NAV_BAR_H) + 4.0;
+
+        self.dl_win.set_inner_size(LogicalSize::new(pop_w, pop_h));
+        self.dl_win.set_outer_position(LogicalPosition::new(lx.max(0.0), ly.max(0.0)));
+
+        let payload = json!({
+            "mode": mode.as_str(),
+            "downloads": downloads,
+            "toastIds": self.dl_toast_ids,
+            "theme": self.settings.theme,
+        });
+        let _ = self.dl_wv.evaluate_script(&format!(
+            "window.renderDownloadPopup&&window.renderDownloadPopup({payload})"
+        ));
+        let was_hidden = self.dl_mode == DownloadPopupMode::Hidden;
+        let was_toast = self.dl_mode == DownloadPopupMode::Toast;
+        self.dl_mode = mode;
+        if was_hidden || (mode == DownloadPopupMode::Click && was_toast) {
+            self.dl_opened_at = Instant::now();
+            if mode == DownloadPopupMode::Click {
+                set_popup_activatable(&self.dl_win, true);
+                self.dl_win.set_visible(true);
+                self.dl_win.set_focus();
+                let _ = self.dl_wv.focus();
+            } else {
+                set_popup_activatable(&self.dl_win, false);
+                set_noactivate_popup_visible(&self.dl_win, true);
+            }
+        }
+    }
+
+    fn show_download_toast(&mut self, db_id: i64, duration_secs: u64) {
+        if self.is_fullscreen() {
+            return;
+        }
+        // Never interrupt an already-open Recent Downloads popup; refresh it in place.
+        if self.dl_mode == DownloadPopupMode::Click {
+            self.render_download_popup(DownloadPopupMode::Click);
+            return;
+        }
+        if !self.dl_toast_ids.contains(&db_id) {
+            self.dl_toast_ids.insert(0, db_id);
+            self.dl_toast_ids.truncate(3);
+        }
+        self.dl_gen += 1;
+        let gen = self.dl_gen;
+        self.render_download_popup(DownloadPopupMode::Toast);
+        let p_hide = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(duration_secs));
+            let _ = p_hide.send_event(UserEvent::HideDownloadToastIfMatch(gen));
+        });
+    }
+
     fn render_omnibox_popup(&mut self, reset_selection: bool) {
         if !self.settings.autocomplete || self.is_fullscreen() {
             self.hide_omnibox();
@@ -1856,6 +2141,121 @@ impl Browser {
         self.navigate_active_to(&target_url);
     }
 
+    fn create_popup_window(
+        &mut self,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+        req_id: u64,
+        _opener_id: u32,
+        initial_url: &str,
+        private: bool,
+        width: f64,
+        height: f64,
+    ) {
+        // Bound concurrent popup windows to avoid runaway popup storms.
+        if self.popups.len() >= 8 {
+            engine::fulfill_pending_popup(req_id, None);
+            return;
+        }
+        let popup_id = self.next_popup_id;
+        self.next_popup_id += 1;
+
+        let scale = self.window.scale_factor();
+        let main_pos = self.window.inner_position().unwrap_or(PhysicalPosition::new(100, 100));
+        let (main_w, main_h) = logical_size(&self.window);
+        let lx = (main_pos.x as f64 / scale) + ((main_w - width) / 2.0).max(0.0);
+        let ly = (main_pos.y as f64 / scale) + ((main_h - height) / 2.0).max(0.0);
+
+        let title = if private {
+            "Nuvora Private — Sign in"
+        } else {
+            "Nuvora"
+        };
+        let Ok(popup_win) = WindowBuilder::new()
+            .with_title(title)
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_visible(true)
+            .with_owner_window(self.window.hwnd())
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_position(LogicalPosition::new(lx, ly))
+            .build(elwt)
+        else {
+            engine::fulfill_pending_popup(req_id, None);
+            return;
+        };
+
+        let p_title = self.proxy.clone();
+        let p_tab = self.proxy.clone();
+        let built = WebViewBuilder::new()
+            .with_background_color(DARK_BG)
+            .with_incognito(private)
+            .with_devtools(true)
+            .with_document_title_changed_handler(move |t| {
+                let _ = p_title.send_event(UserEvent::PopupTitle { popup_id, title: t });
+            })
+            .with_navigation_handler(move |raw_url| {
+                if raw_url.eq_ignore_ascii_case("about:blank") {
+                    return true;
+                }
+                is_allowed_content_navigation(&raw_url)
+            })
+            .with_new_window_req_handler(move |popup_url, _features| {
+                if is_allowed_content_navigation(&popup_url) {
+                    let _ = p_tab.send_event(UserEvent::OpenPopupTab {
+                        opener_id: 0,
+                        url: popup_url,
+                        private,
+                        trusted: false,
+                    });
+                }
+                NewWindowResponse::Deny
+            })
+            .build(&popup_win);
+
+        match built {
+            Ok(wv) => {
+                engine::attach_popup_hooks(
+                    popup_id,
+                    &wv,
+                    Arc::clone(&self.blocker),
+                    Arc::clone(&self.adblock_enabled),
+                    self.proxy.clone(),
+                );
+                // Hand the live CoreWebView2 back to WebView2 so window.opener & postMessage work.
+                engine::fulfill_pending_popup(req_id, Some(&wv));
+                if !initial_url.is_empty()
+                    && !initial_url.eq_ignore_ascii_case("about:blank")
+                    && is_allowed_content_navigation(initial_url)
+                {
+                    let _ = wv.load_url(initial_url);
+                }
+                popup_win.set_focus();
+                self.popups.push(PopupWindow {
+                    id: popup_id,
+                    window: popup_win,
+                    _webview: wv,
+                });
+            }
+            Err(_) => {
+                engine::fulfill_pending_popup(req_id, None);
+            }
+        }
+    }
+
+    fn close_popup_by_id(&mut self, popup_id: u32) {
+        if let Some(pos) = self.popups.iter().position(|p| p.id == popup_id) {
+            let popup = self.popups.remove(pos);
+            drop(popup);
+        }
+    }
+
+    fn close_popup_by_window_id(&mut self, window_id: tao::window::WindowId) {
+        if let Some(pos) = self.popups.iter().position(|p| p.window.id() == window_id) {
+            let popup = self.popups.remove(pos);
+            drop(popup);
+        }
+    }
+
     fn new_tab(&mut self, url: &str, private: bool) -> wry::Result<()> {
         let trusted = is_trusted_internal_url(url);
         self.build_new_tab(url, private, trusted, None)
@@ -1955,8 +2355,7 @@ impl Browser {
         let trusted = trusted && is_trusted_internal_url(url);
         let id = self.next_id;
         self.next_id += 1;
-        let (p1, p2, p3, p_ipc, p_popup) = (
-            self.proxy.clone(),
+        let (p1, p2, p3, p_ipc) = (
             self.proxy.clone(),
             self.proxy.clone(),
             self.proxy.clone(),
@@ -1980,9 +2379,11 @@ impl Browser {
             let auth_proto = Arc::clone(&self.api_auth);
             let st_proto = Arc::clone(&self.storage);
             let sc_proto = Arc::clone(&self.suggest_cache);
-            builder = builder.with_custom_protocol("brows".into(), move |_id, req| {
-                build_trusted_ui_protocol_response(req, &st_proto, &sc_proto, &pr_proto, &auth_proto)
-            });
+            builder = builder
+                .with_custom_protocol("brows".into(), move |_id, req| {
+                    build_trusted_ui_protocol_response(req, &st_proto, &sc_proto, &pr_proto, &auth_proto)
+                })
+                .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
         } else {
             builder = builder.with_custom_protocol("brows".into(), move |_id, req| {
                 build_content_protocol_response(req)
@@ -2007,30 +2408,6 @@ impl Browser {
                         let _ = p_ipc.send_event(UserEvent::Ipc(cmd.to_string()));
                     }
                 }
-            })
-            .with_new_window_req_handler(move |popup_url, _features| {
-                if !popup_url.is_empty() && popup_url != "about:blank" {
-                    if trusted && is_trusted_internal_url(&popup_url) {
-                        let _ = p_popup.send_event(UserEvent::OpenPopupTab {
-                            opener_id: id,
-                            url: popup_url,
-                            private,
-                            trusted: true,
-                        });
-                    } else if is_allowed_content_navigation(&popup_url) {
-                        if let Ok(u) = url::Url::parse(&popup_url) {
-                            if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() {
-                                let _ = p_popup.send_event(UserEvent::OpenPopupTab {
-                                    opener_id: id,
-                                    url: popup_url,
-                                    private,
-                                    trusted: false,
-                                });
-                            }
-                        }
-                    }
-                }
-                NewWindowResponse::Deny
             })
             .with_bounds(self.content_rect())
             .with_incognito(private)
@@ -2089,6 +2466,16 @@ impl Browser {
             Arc::clone(&self.storage),
             self.proxy.clone(),
         );
+        if !trusted {
+            engine::attach_new_window_handler(
+                id,
+                private,
+                &webview,
+                Arc::clone(&self.blocker),
+                Arc::clone(&self.adblock_enabled),
+                self.proxy.clone(),
+            );
+        }
 
         if !trusted {
             let _ = webview.load_url(url);
@@ -2349,6 +2736,21 @@ impl Browser {
                     self.sync_ui();
                 }
             }
+            UserEvent::CreatePopupWindow { req_id, .. } => {
+                // Handled directly inside event_loop.run where EventLoopWindowTarget is available.
+                engine::fulfill_pending_popup(req_id, None);
+            }
+            UserEvent::ClosePopupWindow { popup_id } => {
+                self.close_popup_by_id(popup_id);
+            }
+            UserEvent::PopupTitle { popup_id, title } => {
+                if let Some(p) = self.popups.iter().find(|p| p.id == popup_id) {
+                    let clean = title.trim();
+                    if !clean.is_empty() {
+                        p.window.set_title(&format!("{clean} — Nuvora"));
+                    }
+                }
+            }
             UserEvent::OpenPopupTab { opener_id, url, private, trusted } => {
                 let allow_trusted = trusted && is_trusted_internal_url(&url);
                 let allow_content = !allow_trusted
@@ -2421,6 +2823,7 @@ impl Browser {
             UserEvent::EscapeKey => {
                 self.hide_menu();
                 self.hide_omnibox();
+                self.hide_download_popup();
             }
             UserEvent::RevealTab(id) => {
                 self.reveal_tab(id);
@@ -2555,6 +2958,7 @@ impl Browser {
                     });
                     if let Some(db_id) = db_id {
                         self.active_downloads.insert(id, db_id);
+                        self.show_download_toast(db_id, 5);
                     }
                 }
                 let mut matched = false;
@@ -2650,10 +3054,27 @@ impl Browser {
                 if persisted && (terminal || self.download_ui_at.elapsed() >= Duration::from_millis(120)) {
                     self.download_ui_at = Instant::now();
                     self.sync_ui();
+                    if let Some(db_id) = self.active_downloads.get(&id).copied() {
+                        if terminal {
+                            self.show_download_toast(db_id, 6);
+                        } else if self.dl_mode != DownloadPopupMode::Hidden {
+                            let mode = self.dl_mode;
+                            self.render_download_popup(mode);
+                        }
+                    }
+                }
+            }
+            UserEvent::HideDownloadToastIfMatch(gen) => {
+                if self.dl_mode == DownloadPopupMode::Toast && self.dl_gen == gen {
+                    self.hide_download_popup();
                 }
             }
             UserEvent::DownloadsChanged => {
                 self.sync_ui();
+                if self.dl_mode != DownloadPopupMode::Hidden {
+                    let mode = self.dl_mode;
+                    self.render_download_popup(mode);
+                }
             }
             UserEvent::OpenExternalTab { replace_id, url, private } => {
                 let safe_external = url::Url::parse(&url)
@@ -2674,6 +3095,26 @@ impl Browser {
                         let _ = self.replace_trusted_tab_with_content(replace_id, &url, private);
                     } else {
                         let _ = self.new_content_tab(&url, private);
+                    }
+                }
+            }
+            UserEvent::StartDownloadDrag { id } => {
+                let record = self.storage.lock().ok().and_then(|g| g.get_download(id));
+                let Some(record) = record else { return };
+                match downloads::validate_draggable_download(&record.status, Path::new(&record.path)) {
+                    Ok(valid_path) => {
+                        self.dl_dragging = true;
+                        let _ = downloads::start_file_drag(&valid_path);
+                        self.dl_dragging = false;
+                        self.dl_opened_at = Instant::now();
+                    }
+                    Err(_) => {
+                        if record.status == "completed" {
+                            if let Ok(g) = self.storage.lock() {
+                                g.mark_download_missing(id);
+                            }
+                            self.sync_ui();
+                        }
                     }
                 }
             }
@@ -2999,8 +3440,52 @@ impl Browser {
                 }
             }
             UiCommand::Downloads => {
+                self.hide_download_popup();
                 self.exit_all_fullscreen();
                 self.open_or_focus_internal(DOWNLOADS_URL);
+            }
+            UiCommand::DownloadPopup { action, x, y, width: _ } => {
+                if let (Some(ax), Some(ay)) = (x, y) {
+                    if ax > 0 && ay > 0 {
+                        self.dl_anchor = (ax as f64, ay as f64);
+                        self.dl_anchor_set = true;
+                    }
+                }
+                match action.as_str() {
+                    "anchor" => {
+                        // Track live button coordinates without opening any popup.
+                    }
+                    "toast_pause" => {
+                        if self.dl_mode == DownloadPopupMode::Toast {
+                            self.dl_gen += 1;
+                        }
+                    }
+                    "toast_resume" => {
+                        if self.dl_mode == DownloadPopupMode::Toast {
+                            self.dl_gen += 1;
+                            let gen = self.dl_gen;
+                            let p_hide = self.proxy.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(2500));
+                                let _ = p_hide.send_event(UserEvent::HideDownloadToastIfMatch(gen));
+                            });
+                        }
+                    }
+                    "toggle" => {
+                        self.hide_menu();
+                        self.hide_omnibox();
+                        if self.dl_mode == DownloadPopupMode::Click {
+                            self.hide_download_popup();
+                        } else if self.dl_closed_at.elapsed() >= Duration::from_millis(240) {
+                            self.dl_gen += 1;
+                            self.render_download_popup(DownloadPopupMode::Click);
+                        }
+                    }
+                    "close" => {
+                        self.hide_download_popup();
+                    }
+                    _ => {}
+                }
             }
             UiCommand::ClearData => {
                 if let Ok(g) = self.storage.lock() {
@@ -3462,6 +3947,22 @@ mod tests {
             &sink,
         );
         assert_eq!(read_resp.status(), 403);
+
+        // Remote origins must not initiate native file drag-and-drop either.
+        let drag_resp = call(
+            &auth,
+            with_origin(
+                with_token(
+                    request("POST", "/api/downloads/drag", &format!(r#"{{"id":{id}}}"#)),
+                    "test-api-token",
+                ),
+                remote,
+            ),
+            &storage,
+            &cache,
+            &sink,
+        );
+        assert_eq!(drag_resp.status(), 403);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -408,6 +408,11 @@ class NuvoraDatabase(context: Context) :
     }
 
     @Synchronized
+    fun deleteDownloadRecord(id: Long): Boolean {
+        return writableDatabase.delete("downloads", "id = ?", arrayOf(id.toString())) > 0
+    }
+
+    @Synchronized
     fun clearDownloadRecords() {
         writableDatabase.delete("downloads", null, null)
     }

@@ -2,6 +2,7 @@ package com.nuvora.browser.downloads
 
 import android.Manifest
 import android.app.DownloadManager
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import androidx.core.content.ContextCompat
 import com.nuvora.browser.core.UrlPolicy
@@ -207,15 +209,236 @@ class DownloadController(
         if (stored.isEmpty()) return emptyList()
 
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-            ?: return stored
+            ?: return stored.map { rec ->
+                rec.copy(
+                    canRetry = (rec.status == "failed" || rec.status == "missing") &&
+                        UrlPolicy.isValidDownloadUrl(rec.url)
+                )
+            }
 
         return stored.map { rec ->
-            if (rec.systemDownloadId <= 0L || rec.status == "completed" || rec.status == "failed") {
-                rec
-            } else {
+            val live = if (rec.systemDownloadId > 0L && rec.status != "failed") {
                 queryLiveStatus(dm, rec)
+            } else {
+                rec
+            }
+            enrichDownloadRecord(dm, live)
+        }
+    }
+
+    private fun enrichDownloadRecord(dm: DownloadManager, rec: DownloadRecord): DownloadRecord {
+        if (rec.status == "completed" && rec.systemDownloadId > 0L) {
+            val uri = try {
+                dm.getUriForDownloadedFile(rec.systemDownloadId)
+            } catch (_: Exception) {
+                null
+            }
+            val exists = uri != null && isReadableContentUri(uri)
+            val resolvedMime = if (exists && uri != null) {
+                val resolverMime = try {
+                    context.contentResolver.getType(uri)
+                } catch (_: Exception) {
+                    null
+                }
+                resolveMimeType(rec.mimeType, resolverMime, rec.fileName)
+            } else {
+                resolveMimeType(rec.mimeType, null, rec.fileName)
+            }
+            return if (exists) {
+                rec.copy(
+                    mimeType = resolvedMime,
+                    fileExists = true,
+                    canOpen = true,
+                    canRetry = false,
+                    requiresConfirmation = isInstallableOrExecutable(rec.fileName, resolvedMime),
+                )
+            } else {
+                rec.copy(
+                    status = "missing",
+                    mimeType = resolvedMime,
+                    errorReason = rec.errorReason ?: "File was moved or deleted.",
+                    fileExists = false,
+                    canOpen = false,
+                    canRetry = UrlPolicy.isValidDownloadUrl(rec.url),
+                    requiresConfirmation = false,
+                )
             }
         }
+        return rec.copy(
+            mimeType = resolveMimeType(rec.mimeType, null, rec.fileName),
+            fileExists = if (rec.status == "missing") false else rec.fileExists,
+            canOpen = false,
+            canRetry = (rec.status == "failed" || rec.status == "missing") &&
+                UrlPolicy.isValidDownloadUrl(rec.url),
+        )
+    }
+
+    private fun isReadableContentUri(uri: Uri): Boolean {
+        if (!"content".equals(uri.scheme, ignoreCase = true)) return false
+        return try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Opens a completed download directly through Android's appropriate viewer app
+     * using a secure `content://` URI with temporary read permission.
+     */
+    fun openDownload(id: Long): Result<Unit> {
+        val rec = database.listDownloadRecords(200).firstOrNull { it.id == id }
+            ?: return Result.failure(IllegalArgumentException("Download record not found."))
+        if (rec.systemDownloadId <= 0L) {
+            return Result.failure(IllegalStateException("This download has no saved file reference."))
+        }
+        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+            ?: return Result.failure(IllegalStateException("Android DownloadManager is unavailable."))
+
+        val uri = try {
+            dm.getUriForDownloadedFile(rec.systemDownloadId)
+        } catch (_: Exception) {
+            null
+        } ?: return Result.failure(IllegalStateException("File was moved or deleted from your device."))
+
+        if (!"content".equals(uri.scheme, ignoreCase = true)) {
+            return Result.failure(SecurityException("Refusing to open non-content URI."))
+        }
+        if (!isReadableContentUri(uri)) {
+            return Result.failure(IllegalStateException("File no longer exists at its saved location."))
+        }
+
+        val resolverMime = try {
+            context.contentResolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        val mime = resolveMimeType(rec.mimeType, resolverMime, rec.fileName)
+
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        return try {
+            context.startActivity(viewIntent)
+            Result.success(Unit)
+        } catch (_: ActivityNotFoundException) {
+            val msg = "No installed app can open this file type ($mime)."
+            onToastFeedback(msg)
+            Result.failure(IllegalStateException(msg))
+        } catch (e: Exception) {
+            val msg = "Could not open downloaded file."
+            onToastFeedback(msg)
+            Result.failure(IllegalStateException(msg, e))
+        }
+    }
+
+    private fun resolveReadableDownload(id: Long): Result<Pair<DownloadRecord, Pair<Uri, String>>> {
+        val rec = database.listDownloadRecords(200).firstOrNull { it.id == id }
+            ?: return Result.failure(IllegalArgumentException("Download record not found."))
+        if (rec.systemDownloadId <= 0L) {
+            return Result.failure(IllegalStateException("This download has no saved file reference."))
+        }
+        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+            ?: return Result.failure(IllegalStateException("Android DownloadManager is unavailable."))
+        val uri = try {
+            dm.getUriForDownloadedFile(rec.systemDownloadId)
+        } catch (_: Exception) {
+            null
+        } ?: return Result.failure(IllegalStateException("File was moved or deleted from your device."))
+        if (!"content".equals(uri.scheme, ignoreCase = true)) {
+            return Result.failure(SecurityException("Refusing to expose non-content URI."))
+        }
+        if (!isReadableContentUri(uri)) {
+            return Result.failure(IllegalStateException("File no longer exists at its saved location."))
+        }
+        val resolverMime = try {
+            context.contentResolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        val mime = resolveMimeType(rec.mimeType, resolverMime, rec.fileName)
+        return Result.success(rec to (uri to mime))
+    }
+
+    /**
+     * Opens the Android system "Open with" chooser using a secure `content://` URI
+     * with temporary read permission.
+     */
+    fun openDownloadWith(id: Long): Result<Unit> {
+        val (rec, uriAndMime) = resolveReadableDownload(id).getOrElse { return Result.failure(it) }
+        val (uri, mime) = uriAndMime
+        val target = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(target, "Open ${rec.fileName} with").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(chooser)
+            Result.success(Unit)
+        } catch (_: ActivityNotFoundException) {
+            val msg = "No installed app can open this file type ($mime)."
+            onToastFeedback(msg)
+            Result.failure(IllegalStateException(msg))
+        } catch (e: Exception) {
+            val msg = "Could not show Open with chooser."
+            onToastFeedback(msg)
+            Result.failure(IllegalStateException(msg, e))
+        }
+    }
+
+    /**
+     * Shares a completed download through the Android Sharesheet using a secure `content://` URI
+     * with temporary read permission.
+     */
+    fun shareDownload(id: Long): Result<Unit> {
+        val (rec, uriAndMime) = resolveReadableDownload(id).getOrElse { return Result.failure(it) }
+        val (uri, mime) = uriAndMime
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, rec.fileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "Share ${rec.fileName}").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(chooser)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            val msg = "Could not share downloaded file."
+            onToastFeedback(msg)
+            Result.failure(IllegalStateException(msg, e))
+        }
+    }
+
+    /**
+     * Removes a record from Nuvora's download history without deleting the file from device storage.
+     */
+    fun removeDownloadFromHistory(id: Long): Boolean {
+        return database.deleteDownloadRecord(id)
+    }
+
+    /**
+     * Retries a failed or missing download by re-enqueueing its original validated HTTP/HTTPS URL.
+     */
+    fun retryDownload(id: Long): Result<DownloadRecord> {
+        val rec = database.listDownloadRecords(200).firstOrNull { it.id == id }
+            ?: return Result.failure(IllegalArgumentException("Download record not found."))
+        if (!UrlPolicy.isValidDownloadUrl(rec.url)) {
+            return Result.failure(IllegalArgumentException("Only valid HTTP/HTTPS downloads can be retried."))
+        }
+        return enqueueDownload(
+            rawUrl = rec.url,
+            mimeType = rec.mimeType.ifBlank { null },
+        )
     }
 
     fun clearDownloadHistory() {
@@ -268,6 +491,78 @@ class DownloadController(
                 .trim()
                 .trim('.', '_')
             return if (cleaned.isEmpty()) "download_${System.currentTimeMillis()}.bin" else cleaned.take(180)
+        }
+
+        private val EXTENSION_MIME_FALLBACK = mapOf(
+            "pdf" to "application/pdf",
+            "txt" to "text/plain",
+            "csv" to "text/csv",
+            "json" to "application/json",
+            "xml" to "application/xml",
+            "html" to "text/html",
+            "htm" to "text/html",
+            "jpg" to "image/jpeg",
+            "jpeg" to "image/jpeg",
+            "png" to "image/png",
+            "gif" to "image/gif",
+            "webp" to "image/webp",
+            "svg" to "image/svg+xml",
+            "mp3" to "audio/mpeg",
+            "m4a" to "audio/mp4",
+            "wav" to "audio/wav",
+            "ogg" to "audio/ogg",
+            "mp4" to "video/mp4",
+            "webm" to "video/webm",
+            "mkv" to "video/x-matroska",
+            "zip" to "application/zip",
+            "rar" to "application/vnd.rar",
+            "7z" to "application/x-7z-compressed",
+            "tar" to "application/x-tar",
+            "gz" to "application/gzip",
+            "doc" to "application/msword",
+            "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls" to "application/vnd.ms-excel",
+            "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ppt" to "application/vnd.ms-powerpoint",
+            "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "apk" to "application/vnd.android.package-archive",
+            "epub" to "application/epub+zip",
+        )
+
+        internal fun guessMimeFromFileName(fileName: String): String? {
+            val dot = fileName.lastIndexOf('.')
+            if (dot < 0 || dot >= fileName.length - 1) return null
+            val ext = fileName.substring(dot + 1).lowercase()
+            EXTENSION_MIME_FALLBACK[ext]?.let { return it }
+            return try {
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun resolveMimeType(
+            storedMime: String?,
+            resolverMime: String?,
+            fileName: String,
+        ): String {
+            val cleanResolver = resolverMime?.trim()?.substringBefore(';')?.lowercase().orEmpty()
+            if (cleanResolver.isNotEmpty() && cleanResolver != "application/octet-stream" && cleanResolver != "*/*") {
+                return cleanResolver
+            }
+            val cleanStored = storedMime?.trim()?.substringBefore(';')?.lowercase().orEmpty()
+            if (cleanStored.isNotEmpty() && cleanStored != "application/octet-stream" && cleanStored != "*/*") {
+                return cleanStored
+            }
+            return guessMimeFromFileName(fileName) ?: "application/octet-stream"
+        }
+
+        internal fun isInstallableOrExecutable(fileName: String, mimeType: String): Boolean {
+            val lowerName = fileName.lowercase()
+            val lowerMime = mimeType.lowercase()
+            return lowerMime == "application/vnd.android.package-archive" ||
+                lowerName.endsWith(".apk") ||
+                lowerName.endsWith(".xapk")
         }
 
         private fun describeFailureReason(reason: Int): String = when (reason) {
