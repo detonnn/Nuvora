@@ -148,6 +148,18 @@ export interface BrowserVersionInfo {
   webViewPackage?: string;
 }
 
+export interface UpdateCheckResult {
+  ok: boolean;
+  available: boolean;
+  current_version: string;
+  latest_version?: string;
+  tag?: string;
+  asset_name?: string;
+  asset_url?: string;
+  release_url?: string;
+  error?: string;
+}
+
 export interface BrowserState {
   platform?: 'desktop' | 'android';
   version?: string;

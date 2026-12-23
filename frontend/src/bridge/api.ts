@@ -18,6 +18,7 @@ import type {
   ImportResult,
   PulseSettings,
   SuggestionItem,
+  UpdateCheckResult,
 } from '../types/browser';
 import { androidBrowser } from './androidBridge';
 import { DEFAULT_SETTINGS } from './ipc';
@@ -330,8 +331,26 @@ export const nuvoraApi = {
       product: 'Nuvora',
       tagline: 'Explore Beyond.',
       platform: 'desktop',
-      versionName: '1.0.0',
+      versionName: '1.2.3',
     };
+  },
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    if (isAndroid()) {
+      return await androidBrowser.checkForUpdates();
+    }
+    return await desktopApiFetch('/api/update/check').then((r) => r.json());
+  },
+
+  async installUpdate(url: string, assetName = ''): Promise<DownloadActionResult> {
+    if (isAndroid()) {
+      return await androidBrowser.installUpdate(url);
+    }
+    return await desktopApiFetch('/api/update/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, asset_name: assetName }),
+    }).then((r) => r.json());
   },
 
   navigateToUrl(url: string): void {

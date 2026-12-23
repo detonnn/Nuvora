@@ -16,6 +16,7 @@ import type {
   ImportResult,
   PulseSettings,
   SuggestionItem,
+  UpdateCheckResult,
 } from '../types/browser';
 
 export type AndroidBridgeAction =
@@ -61,6 +62,8 @@ export type AndroidBridgeAction =
   | 'clearDownloads'
   | 'shareCurrentPage'
   | 'getBrowserVersion'
+  | 'checkForUpdates'
+  | 'installUpdate'
   | 'getPulseSettings'
   | 'updatePulseSettings'
   | 'testPulseNotification'
@@ -306,6 +309,9 @@ export const androidBrowser = {
   clearDownloads: () => invokeAndroidBridge<{ ok: boolean }>('clearDownloads'),
   shareCurrentPage: () => invokeAndroidBridge<{ ok: boolean }>('shareCurrentPage'),
   getBrowserVersion: () => invokeAndroidBridge<BrowserVersionInfo>('getBrowserVersion'),
+  checkForUpdates: () => invokeAndroidBridge<UpdateCheckResult>('checkForUpdates', {}, 15000),
+  installUpdate: (url: string) =>
+    invokeAndroidBridge<{ ok: boolean; error?: string }>('installUpdate', { url }),
   getPulseSettings: () => invokeAndroidBridge<PulseSettings>('getPulseSettings'),
   updatePulseSettings: (settings: PulseSettings) =>
     invokeAndroidBridge<PulseSettings>(

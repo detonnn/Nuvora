@@ -12,6 +12,7 @@ import type {
   HistoryItem,
   PulsePermissionStatus,
   PulseSettings,
+  UpdateCheckResult,
 } from '../types/browser';
 import { FileTypeIcon } from './FileTypeIcon';
 import {
@@ -150,6 +151,9 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
 
   // Browser version metadata
   const [versionInfo, setVersionInfo] = useState<BrowserVersionInfo | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
 
   // Nuvora Pulse (Android only)
   const [pulse, setPulse] = useState<PulseSettings | null>(null);
@@ -789,9 +793,80 @@ export const SettingsPanel: React.FC<{ initialSection?: SectionId }> = ({
               </Card>
 
               {versionInfo && (
-                <div className="px-2 pt-1 text-[11.5px] text-[#7f8594]">
-                  Nuvora v{versionInfo.versionName} ({versionInfo.platform === 'android' ? 'Android Mobile' : 'Windows Desktop'}) &mdash; Explore Beyond.
-                </div>
+                <Card>
+                  <div className="flex flex-col gap-2.5 px-4 py-3.5">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <div>
+                        <div className="text-[13px] font-medium text-[#e6e8ed]">
+                          Nuvora v{versionInfo.versionName} ({versionInfo.platform === 'android' ? 'Android Mobile' : 'Windows Desktop'})
+                        </div>
+                        <div className="text-[11.5px] text-[#7f8594] mt-0.5">
+                          {updateState
+                            ? updateState.ok
+                              ? updateState.available
+                                ? `Update available: ${updateState.tag || `v${updateState.latest_version}`}`
+                                : 'You are up to date.'
+                              : updateState.error || 'Could not check for updates.'
+                            : 'Check for official in-place updates without losing data.'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {updateState?.available && updateState.asset_url && (
+                          <button
+                            type="button"
+                            disabled={installingUpdate}
+                            onClick={async () => {
+                              setInstallingUpdate(true);
+                              try {
+                                const res = await nuvoraApi.installUpdate(
+                                  updateState.asset_url!,
+                                  updateState.asset_name || ''
+                                );
+                                showToast(
+                                  res.ok
+                                    ? isAndroid()
+                                      ? 'Downloading update APK — open Downloads when finished to install'
+                                      : 'Update downloaded — launching in-place installer'
+                                    : res.error || 'Could not start update'
+                                );
+                              } finally {
+                                setInstallingUpdate(false);
+                              }
+                            }}
+                            className="h-8 px-3.5 rounded-full bg-[#a5b4fc] text-[#111318] font-semibold text-[12px] disabled:opacity-50"
+                          >
+                            {installingUpdate ? 'Downloading…' : 'Update now'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={checkingUpdate}
+                          onClick={async () => {
+                            setCheckingUpdate(true);
+                            try {
+                              const res = await nuvoraApi.checkForUpdates();
+                              setUpdateState(res);
+                              if (!res.ok) {
+                                showToast(res.error || 'Could not check for updates');
+                              } else if (res.available) {
+                                showToast(`Update available: ${res.tag || res.latest_version}`);
+                              } else {
+                                showToast('Nuvora is up to date');
+                              }
+                            } catch {
+                              showToast('Could not reach update server');
+                            } finally {
+                              setCheckingUpdate(false);
+                            }
+                          }}
+                          className="h-8 px-3 rounded-full border border-[#343846] text-[#c9cdd8] text-[12px] hover:bg-white/5 disabled:opacity-50 transition-colors"
+                        >
+                          {checkingUpdate ? 'Checking…' : 'Check for updates'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </Card>
               )}
             </section>
           )}

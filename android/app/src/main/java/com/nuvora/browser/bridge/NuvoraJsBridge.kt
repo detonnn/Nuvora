@@ -12,8 +12,10 @@ import com.nuvora.browser.engine.BrowserEngineController
 import com.nuvora.browser.model.AppSettings
 import com.nuvora.browser.pulse.PulseController
 import com.nuvora.browser.storage.NuvoraDatabase
+import com.nuvora.browser.updater.AppUpdater
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 /**
  * Controlled, token-authenticated React <-> Kotlin bridge.
@@ -39,6 +41,9 @@ class NuvoraJsBridge(
     private val onShareUrl: (String, String) -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val updateExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "nuvora-updater").apply { isDaemon = true }
+    }
 
     @JavascriptInterface
     fun postMessage(rawJson: String) {
@@ -68,6 +73,17 @@ class NuvoraJsBridge(
             }
 
             try {
+                if (action == "checkForUpdates") {
+                    updateExecutor.execute {
+                        val res = AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+                        mainHandler.post {
+                            if (requestId.isNotEmpty()) {
+                                sendResponse(requestId, ok = true, data = res, error = null)
+                            }
+                        }
+                    }
+                    return@post
+                }
                 val resultData = handleValidatedAction(action, payload)
                 if (requestId.isNotEmpty()) {
                     sendResponse(requestId, ok = true, data = resultData, error = null)
@@ -415,6 +431,18 @@ class NuvoraJsBridge(
                     .put("versionCode", BuildConfig.VERSION_CODE)
                     .put("productionSigned", BuildConfig.PRODUCTION_SIGNED)
                     .put("webViewPackage", WebView.getCurrentWebViewPackage()?.versionName ?: "System WebView")
+            }
+
+            "installUpdate" -> {
+                val url = payload.optString("url", "").trim()
+                val res = AppUpdater.downloadUpdateApk(downloadController, url)
+                if (res.isSuccess) {
+                    JSONObject().put("ok", true)
+                } else {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", res.exceptionOrNull()?.message ?: "Could not start update download.")
+                }
             }
 
             "getPulseSettings" -> pulseController.stateJson()

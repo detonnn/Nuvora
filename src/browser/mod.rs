@@ -1062,6 +1062,30 @@ fn build_trusted_ui_protocol_response(
             }
             json_resp(json!({"ok": removed, "error": if removed { serde_json::Value::Null } else { json!("Download not found.") }}))
         }
+        ("GET", "/api/update/check") => {
+            let res = crate::updater::check_latest_release(env!("CARGO_PKG_VERSION"));
+            json_resp(serde_json::to_value(res).unwrap_or_default())
+        }
+        ("POST", "/api/update/install") => {
+            #[derive(Deserialize)]
+            struct InstallIn {
+                url: String,
+                #[serde(default)]
+                asset_name: String,
+            }
+            let Ok(payload) = serde_json::from_slice::<InstallIn>(req.body()) else {
+                return json_resp(json!({"ok": false, "error": "Invalid update request."}));
+            };
+            let asset_name = if payload.asset_name.trim().is_empty() {
+                "Nuvora-Setup-x64.exe"
+            } else {
+                payload.asset_name.trim()
+            };
+            match crate::updater::download_and_launch_installer(&payload.url, asset_name) {
+                Ok(_) => json_resp(json!({"ok": true})),
+                Err(error) => json_resp(json!({"ok": false, "error": error})),
+            }
+        }
         ("GET", "/api/downloads/icon") => {
             let id = req
                 .uri()

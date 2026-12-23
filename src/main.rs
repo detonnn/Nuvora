@@ -5,6 +5,7 @@ mod browser;
 mod downloads;
 mod privacy;
 mod storage;
+mod updater;
 
 use std::io::Write;
 
