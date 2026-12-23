@@ -52,6 +52,7 @@ export type AndroidBridgeAction =
   | 'requestDefaultBrowser'
   | 'requestDownload'
   | 'getDownloads'
+  | 'getDownloadIcon'
   | 'openDownloadFile'
   | 'openDownloadWith'
   | 'shareDownload'
@@ -290,6 +291,8 @@ export const androidBrowser = {
   requestDefaultBrowser: () => invokeAndroidBridge<{ ok: boolean }>('requestDefaultBrowser'),
   requestDownload: (url: string) => invokeAndroidBridge<DownloadItem>('requestDownload', { url }),
   getDownloads: () => invokeAndroidBridge<DownloadItem[]>('getDownloads'),
+  getDownloadIcon: (id: number) =>
+    invokeAndroidBridge<{ dataUrl: string | null }>('getDownloadIcon', { id }),
   openDownloadFile: (id: number) =>
     invokeAndroidBridge<{ ok: boolean; error?: string }>('openDownloadFile', { id }),
   openDownloadWith: (id: number) =>

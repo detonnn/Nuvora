@@ -8,9 +8,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.drawable.Drawable
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.util.LruCache
+import android.util.Size
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
@@ -18,6 +27,9 @@ import androidx.core.content.ContextCompat
 import com.nuvora.browser.core.UrlPolicy
 import com.nuvora.browser.model.DownloadRecord
 import com.nuvora.browser.storage.NuvoraDatabase
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 
 /**
  * Handles Android WebView file downloads safely via Android's native `DownloadManager`.
@@ -42,6 +54,7 @@ class DownloadController(
 
     private var pendingDownload: PendingDownload? = null
     private var receiverRegistered = false
+    private val iconCache = LruCache<String, String>(64)
 
     private val completionReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -227,14 +240,10 @@ class DownloadController(
     }
 
     private fun enrichDownloadRecord(dm: DownloadManager, rec: DownloadRecord): DownloadRecord {
-        if (rec.status == "completed" && rec.systemDownloadId > 0L) {
-            val uri = try {
-                dm.getUriForDownloadedFile(rec.systemDownloadId)
-            } catch (_: Exception) {
-                null
-            }
-            val exists = uri != null && isReadableContentUri(uri)
-            val resolvedMime = if (exists && uri != null) {
+        if (rec.status == "completed") {
+            val uri = resolveDownloadUri(dm, rec)
+            val exists = uri != null
+            val resolvedMime = if (uri != null) {
                 val resolverMime = try {
                     context.contentResolver.getType(uri)
                 } catch (_: Exception) {
@@ -253,6 +262,7 @@ class DownloadController(
                     requiresConfirmation = isInstallableOrExecutable(rec.fileName, resolvedMime),
                 )
             } else {
+                iconCache.evictAll()
                 rec.copy(
                     status = "missing",
                     mimeType = resolvedMime,
@@ -273,10 +283,87 @@ class DownloadController(
         )
     }
 
+    /**
+     * Resolves a verified, readable `content://` URI for a downloaded file using three safe tiers:
+     * 1. `DownloadManager.getUriForDownloadedFile(systemDownloadId)`
+     * 2. `DownloadManager.Query` `COLUMN_MEDIAPROVIDER_URI` / `COLUMN_LOCAL_URI`
+     * 3. Scoped-storage `MediaStore.Downloads` lookup by exact `DISPLAY_NAME` (API 29+)
+     */
+    private fun resolveDownloadUri(dm: DownloadManager, rec: DownloadRecord): Uri? {
+        if (rec.systemDownloadId > 0L) {
+            val primary = try {
+                dm.getUriForDownloadedFile(rec.systemDownloadId)
+            } catch (_: Exception) {
+                null
+            }
+            if (primary != null && isReadableContentUri(primary)) {
+                return primary
+            }
+
+            // Tier 2: Query DownloadManager metadata columns directly (OEM ROM compatibility).
+            val queried = try {
+                dm.query(DownloadManager.Query().setFilterById(rec.systemDownloadId))?.use { c ->
+                    if (!c.moveToFirst()) return@use null
+                    val mediaIdx = c.getColumnIndex(DownloadManager.COLUMN_MEDIAPROVIDER_URI)
+                    val mediaUriStr = if (mediaIdx >= 0) c.getString(mediaIdx) else null
+                    if (!mediaUriStr.isNullOrBlank()) {
+                        val parsed = Uri.parse(mediaUriStr)
+                        if (isReadableContentUri(parsed)) return@use parsed
+                    }
+                    val localIdx = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+                    val localUriStr = if (localIdx >= 0) c.getString(localIdx) else null
+                    if (!localUriStr.isNullOrBlank()) {
+                        val parsed = Uri.parse(localUriStr)
+                        if (isReadableContentUri(parsed)) return@use parsed
+                    }
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (queried != null) return queried
+        }
+
+        // Tier 3: MediaStore.Downloads lookup by DISPLAY_NAME (handles pre-migration / updated rows).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && rec.fileName.isNotBlank()) {
+            return try {
+                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                val projection = arrayOf(MediaStore.MediaColumns._ID)
+                val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+                val selectionArgs = arrayOf(rec.fileName)
+                context.contentResolver.query(
+                    collection,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val itemId = c.getLong(0)
+                        val candidate = Uri.withAppendedPath(collection, itemId.toString())
+                        if (isReadableContentUri(candidate)) {
+                            return@use candidate
+                        }
+                    }
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return null
+    }
+
     private fun isReadableContentUri(uri: Uri): Boolean {
         if (!"content".equals(uri.scheme, ignoreCase = true)) return false
+        try {
+            if (context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } == true) {
+                return true
+            }
+        } catch (_: Exception) {
+        }
         return try {
-            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            context.contentResolver.openInputStream(uri)?.use { true } == true
         } catch (_: Exception) {
             false
         }
@@ -287,33 +374,8 @@ class DownloadController(
      * using a secure `content://` URI with temporary read permission.
      */
     fun openDownload(id: Long): Result<Unit> {
-        val rec = database.listDownloadRecords(200).firstOrNull { it.id == id }
-            ?: return Result.failure(IllegalArgumentException("Download record not found."))
-        if (rec.systemDownloadId <= 0L) {
-            return Result.failure(IllegalStateException("This download has no saved file reference."))
-        }
-        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-            ?: return Result.failure(IllegalStateException("Android DownloadManager is unavailable."))
-
-        val uri = try {
-            dm.getUriForDownloadedFile(rec.systemDownloadId)
-        } catch (_: Exception) {
-            null
-        } ?: return Result.failure(IllegalStateException("File was moved or deleted from your device."))
-
-        if (!"content".equals(uri.scheme, ignoreCase = true)) {
-            return Result.failure(SecurityException("Refusing to open non-content URI."))
-        }
-        if (!isReadableContentUri(uri)) {
-            return Result.failure(IllegalStateException("File no longer exists at its saved location."))
-        }
-
-        val resolverMime = try {
-            context.contentResolver.getType(uri)
-        } catch (_: Exception) {
-            null
-        }
-        val mime = resolveMimeType(rec.mimeType, resolverMime, rec.fileName)
+        val (rec, uriAndMime) = resolveReadableDownload(id).getOrElse { return Result.failure(it) }
+        val (uri, mime) = uriAndMime
 
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
@@ -329,7 +391,7 @@ class DownloadController(
             onToastFeedback(msg)
             Result.failure(IllegalStateException(msg))
         } catch (e: Exception) {
-            val msg = "Could not open downloaded file."
+            val msg = "Could not open ${rec.fileName}."
             onToastFeedback(msg)
             Result.failure(IllegalStateException(msg, e))
         }
@@ -338,21 +400,12 @@ class DownloadController(
     private fun resolveReadableDownload(id: Long): Result<Pair<DownloadRecord, Pair<Uri, String>>> {
         val rec = database.listDownloadRecords(200).firstOrNull { it.id == id }
             ?: return Result.failure(IllegalArgumentException("Download record not found."))
-        if (rec.systemDownloadId <= 0L) {
-            return Result.failure(IllegalStateException("This download has no saved file reference."))
-        }
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
             ?: return Result.failure(IllegalStateException("Android DownloadManager is unavailable."))
-        val uri = try {
-            dm.getUriForDownloadedFile(rec.systemDownloadId)
-        } catch (_: Exception) {
-            null
-        } ?: return Result.failure(IllegalStateException("File was moved or deleted from your device."))
+        val uri = resolveDownloadUri(dm, rec)
+            ?: return Result.failure(IllegalStateException("File was moved or deleted from your device."))
         if (!"content".equals(uri.scheme, ignoreCase = true)) {
             return Result.failure(SecurityException("Refusing to expose non-content URI."))
-        }
-        if (!isReadableContentUri(uri)) {
-            return Result.failure(IllegalStateException("File no longer exists at its saved location."))
         }
         val resolverMime = try {
             context.contentResolver.getType(uri)
@@ -361,6 +414,150 @@ class DownloadController(
         }
         val mime = resolveMimeType(rec.mimeType, resolverMime, rec.fileName)
         return Result.success(rec to (uri to mime))
+    }
+
+    /**
+     * Extracts a real native Android icon or thumbnail for a completed download as a compact
+     * PNG data URL. Never installs or executes downloaded APKs or files.
+     */
+    fun getDownloadIconDataUrl(id: Long): String? {
+        val (rec, uriAndMime) = resolveReadableDownload(id).getOrNull() ?: return null
+        val (uri, mime) = uriAndMime
+        val cacheKey = "${rec.id}:$uri"
+        iconCache.get(cacheKey)?.let { return it }
+
+        val bitmap: Bitmap? = try {
+            when {
+                isInstallableOrExecutable(rec.fileName, mime) -> extractApkIconBitmap(uri)
+                mime.startsWith("image/") -> extractImageThumbnail(uri, 96)
+                mime.startsWith("video/") -> extractVideoThumbnail(uri, 96)
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                    try {
+                        context.contentResolver.loadThumbnail(uri, Size(96, 96), null)
+                    } catch (_: Exception) {
+                        extractSystemViewerIcon(uri, mime)
+                    }
+                }
+                else -> extractSystemViewerIcon(uri, mime)
+            }
+        } catch (_: Exception) {
+            null
+        } ?: extractSystemViewerIcon(uri, mime)
+
+        val bmp = bitmap ?: return null
+        return try {
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
+            val dataUrl = "data:image/png;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            iconCache.put(cacheKey, dataUrl)
+            dataUrl
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                if (!bmp.isRecycled) bmp.recycle()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun extractImageThumbnail(uri: Uri, targetSize: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= targetSize && bounds.outHeight / (sample * 2) >= targetSize) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, opts)
+        } ?: return null
+        return scaleBitmapFit(decoded, targetSize)
+    }
+
+    private fun extractVideoThumbnail(uri: Uri, targetSize: Int): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: return null
+            scaleBitmapFit(frame, targetSize)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun extractApkIconBitmap(uri: Uri): Bitmap? {
+        val probeDir = File(context.cacheDir, "apk_icon_probe").apply { mkdirs() }
+        val tmpApk = File.createTempFile("icon_", ".apk", probeDir)
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmpApk).use { output ->
+                    input.copyTo(output, bufferSize = 32 * 1024)
+                }
+            } ?: return null
+            val pm = context.packageManager
+            val pkgInfo = pm.getPackageArchiveInfo(tmpApk.absolutePath, 0) ?: return null
+            val appInfo = pkgInfo.applicationInfo ?: return null
+            appInfo.sourceDir = tmpApk.absolutePath
+            appInfo.publicSourceDir = tmpApk.absolutePath
+            val drawable = appInfo.loadIcon(pm)
+            drawableToBitmap(drawable, 96)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                tmpApk.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun extractSystemViewerIcon(uri: Uri, mime: String): Bitmap? {
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val resolve = context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                .firstOrNull() ?: return null
+            drawableToBitmap(resolve.loadIcon(context.packageManager), 96)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun drawableToBitmap(drawable: Drawable, size: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        drawable.setBounds(0, 0, canvas.width, canvas.height)
+        drawable.draw(canvas)
+        return bmp
+    }
+
+    private fun scaleBitmapFit(source: Bitmap, maxDim: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= maxDim && h <= maxDim) return source
+        val ratio = minOf(maxDim.toFloat() / w.toFloat(), maxDim.toFloat() / h.toFloat())
+        val outW = (w * ratio).toInt().coerceAtLeast(1)
+        val outH = (h * ratio).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(source, outW, outH, true)
+        if (scaled !== source) {
+            try {
+                source.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        return scaled
     }
 
     /**

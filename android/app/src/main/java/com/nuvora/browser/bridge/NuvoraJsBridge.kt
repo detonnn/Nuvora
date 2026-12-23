@@ -326,6 +326,13 @@ class NuvoraJsBridge(
                 JSONArray().apply { list.forEach { put(it.toJson()) } }
             }
 
+            "getDownloadIcon" -> {
+                val id = payload.optLong("id", -1L)
+                require(id > 0L) { "Valid download id is required" }
+                val dataUrl = downloadController.getDownloadIconDataUrl(id)
+                JSONObject().put("dataUrl", dataUrl ?: JSONObject.NULL)
+            }
+
             "openDownloadFile" -> {
                 val id = payload.optLong("id", -1L)
                 require(id > 0L) { "Valid download id is required" }

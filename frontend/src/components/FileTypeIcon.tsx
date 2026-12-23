@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { nuvoraApi } from '../bridge/api';
-import { isAndroid } from '../platform';
 
 export type FileCategory =
   | 'apk'
@@ -217,7 +216,7 @@ export const FileTypeIcon: React.FC<FileTypeIconProps> = ({
   size = 'md',
   className = '',
 }) => {
-  const canTryNative = !isAndroid() && typeof downloadId === 'number' && downloadId > 0 && fileExists !== false;
+  const canTryNative = typeof downloadId === 'number' && downloadId > 0 && fileExists !== false;
   const [nativeUrl, setNativeUrl] = useState<string | null>(() =>
     canTryNative && downloadId ? nativeIconCache.get(downloadId) ?? null : null
   );

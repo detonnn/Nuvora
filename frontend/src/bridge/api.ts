@@ -248,7 +248,15 @@ export const nuvoraApi = {
   },
 
   async getDownloadIconBlobUrl(id: number): Promise<string | null> {
-    if (isAndroid() || !Number.isFinite(id) || id <= 0) return null;
+    if (!Number.isFinite(id) || id <= 0) return null;
+    if (isAndroid()) {
+      try {
+        const res = await androidBrowser.getDownloadIcon(id);
+        return res?.dataUrl || null;
+      } catch {
+        return null;
+      }
+    }
     try {
       const resp = await desktopApiFetch(`/api/downloads/icon?id=${encodeURIComponent(String(id))}`);
       if (!resp.ok) return null;
