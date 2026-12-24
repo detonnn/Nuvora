@@ -1,7 +1,7 @@
 # Nuvora
 
 <p align="center">
-  <img src="ui/logo.webp" alt="Nuvora Browser Logo" width="160"/>
+  <img src="ui/logo.webp" alt="Nuvora Browser Logo" width="260"/>
 </p>
 
 <h3 align="center">Explore Beyond.</h3>
